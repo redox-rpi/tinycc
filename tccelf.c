@@ -2335,7 +2335,13 @@ static int sort_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         }
         k += j;
         /* make our standard sections come last to have _etext/_edata correct values */
-        if (s->sh_num <= bss_section->sh_num && !s1->static_link)
+        if (s->sh_num <= bss_section->sh_num
+#ifndef TCC_TARGET_VC4
+            /* -static: .text first (i386 linux kernel); VC4 keeps the
+               first object's own code section (.text.start) at -Ttext */
+            && !s1->static_link
+#endif
+            )
             ++k;
         /* make RELRO section writable */
         if ((k & 0xfff0) == 0x140)
