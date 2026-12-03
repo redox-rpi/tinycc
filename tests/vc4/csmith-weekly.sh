@@ -16,8 +16,8 @@
 #                        at RESIM_REV of tests/vc4/ci/pins.sh, as in CI;
 #                        an older resim gives false mismatches, e.g. W48 with
 #                        upstream e9f04a3 and vc4-tcc's fused compare and branch)
-#   PI_TESTS_CLONE=dir   pi-tests clone (default ~/pi-tests-tcc; cloned if
-#                        missing)
+#   PI_TESTS_CLONE=dir   pi-tests clone (default
+#                        ~/rpi-project/tcc-vc4/pi-tests-tcc; cloned if missing)
 #   TOKEN_FILE=file      GitHub token for pi-tests (default
 #                        ~/.config/redox-rpi/github-token); without it the
 #                        line stays in $CSMITH_WORK/csmith.jsonl only
@@ -32,7 +32,7 @@ work=${CSMITH_WORK:-$HOME/rbc-build/tcc-csmith-work}
 count=${CSMITH_COUNT:-1000}
 prefix=${VC4_PREFIX:-$HOME/rbc-build/toolchains/prefix/bin/vc4-elf-}
 emul=${VC4EMUL:-}
-tests=${PI_TESTS_CLONE:-$HOME/pi-tests-tcc}
+tests=${PI_TESTS_CLONE:-$HOME/rpi-project/tcc-vc4/pi-tests-tcc}
 token=${TOKEN_FILE:-$HOME/.config/redox-rpi/github-token}
 log() { echo "$(date -u +%H:%M:%S) $*"; }
 
