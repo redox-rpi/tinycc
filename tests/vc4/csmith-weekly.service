@@ -11,5 +11,6 @@ Type=oneshot
 # while bash reads it, so the service runs a copy. For systemd, $$ is $.
 Environment=CSMITH_ROOT=%h/rbc-build/tcc-csmith
 Environment=CSMITH_BRANCH=main
+Environment=PI_TESTS_CLONE=%h/rpi-project/tcc-vc4/pi-tests-tcc
 ExecStart=/bin/bash -lc 'mkdir -p ~/rbc-build/tcc-csmith-work; copy=$$(mktemp); cp "$$CSMITH_ROOT/tests/vc4/csmith-weekly.sh" "$$copy"; bash "$$copy" >> ~/rbc-build/tcc-csmith-work/$$(date -u +%%G-W%%V).log 2>&1; r=$$?; rm -f "$$copy"; exit $$r'
 TimeoutStartSec=6h
