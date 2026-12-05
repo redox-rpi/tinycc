@@ -1,7 +1,8 @@
 # Weekly look at upstream TinyCC (repo.or.cz, branch mob): test-merge it
 # into main, run the vc4 workflow's tests on the result and offer it as a
-# PR "upstream sync YYYY-Www". It never merges into main; the maintainer
-# does, with a merge commit. A merge conflict becomes an issue instead.
+# PR "upstream sync YYYY-Www (no squash)". It never merges into main; the
+# maintainer does, with a merge commit (the title says so). A merge
+# conflict becomes an issue instead.
 # Also keeps this repository's mob a plain copy of upstream (fast-forward
 # only). See docs/vc4-decisions.md.
 #
@@ -89,7 +90,7 @@ jobs:
               echo
               git log --format='- %h %ad %an: %s' --date=short origin/main.."$up"
               echo
-              echo "Resolve by hand on a branch \`$branch\` and open the PR \"upstream sync $week\" (merge commit, no squash)."
+              echo "Resolve by hand on a branch \`$branch\` and open the PR \"upstream sync $week (no squash)\" (merge commit)."
               echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             } > "$RUNNER_TEMP/issue.md"
             num=$(gh issue list --state open --search "\"$title\" in:title" --json number -q '.[0].number')
@@ -135,7 +136,7 @@ jobs:
         git fetch -q origin main "$BRANCH"
         tip=$(git rev-parse --short "origin/$BRANCH")
         commits=$(git log --no-merges --format='- %h %ad %an: %s' --date=short "origin/main..origin/$BRANCH")
-        title="upstream sync $WEEK"
+        title="upstream sync $WEEK (no squash)"
         arm=
         if grep -qiE 'arm64|aarch64' <<< "$commits"; then
           arm='**aarch64:** this sync has arm64 changes; the TCC-on-Redox track (aarch64) builds from this fork too.'
@@ -171,7 +172,7 @@ jobs:
           done
         else
           # Actions may not create PRs here: an issue with the compare link
-          ititle="$title: ready for a PR"
+          ititle="upstream sync $WEEK: ready for a PR"
           {
             echo "The branch \`$BRANCH\` merges upstream TinyCC mob into \`main\`; the workflow could not open the PR itself."
             echo
