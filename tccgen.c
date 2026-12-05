@@ -139,7 +139,6 @@ static void block(int flags);
 static void gen_cast(CType *type);
 static void gen_cast_s(int t);
 static inline CType *pointed_type(CType *type);
-static void check_restrict_type(CType *type);
 static int type_qualifiers(CType *type);
 static void parse_btype_qualify(CType *type, int qualifiers);
 static int is_compatible_types(CType *type1, CType *type2);
@@ -2689,8 +2688,6 @@ static void type_to_str(char *buf, int buf_size,
     if (t & VT_INLINE)
         pstrcat(buf, buf_size, "inline ");
     if (bt != VT_PTR) {
-        if (t & VT_RESTRICT)
-            pstrcat(buf, buf_size, "restrict ");
         if (t & VT_VOLATILE)
             pstrcat(buf, buf_size, "volatile ");
         if (t & VT_CONSTANT)
@@ -2789,8 +2786,6 @@ static void type_to_str(char *buf, int buf_size,
             goto no_var;
         }
         pstrcpy(buf1, sizeof(buf1), "*");
-        if (t & VT_RESTRICT)
-            pstrcat(buf1, sizeof(buf1), "restrict ");
         if (t & VT_CONSTANT)
             pstrcat(buf1, sizeof(buf1), "const ");
         if (t & VT_VOLATILE)
@@ -2897,22 +2892,23 @@ static int compare_types(CType *type1, CType *type2, int unqualified)
         t2 &= ~VT_DEFSIGN;
     }
     /* XXX: bitfields ? */
+    if ((t1 & VT_ARRAY_MASK) && (t2 & VT_ARRAY_MASK)) {
+        if ((t1 ^ t2) & ~VT_ARRAY_MASK)
+            return 0;
+        /* Only fixed bounds are stored as element counts. */
+        if ((t1 & t2 & VT_ARRAY) && type1->ref->c >= 0 && type2->ref->c >= 0
+            && type1->ref->c != type2->ref->c)
+            return 0;
+        return compare_types(pointed_type(type1), pointed_type(type2), unqualified);
+    }
     if (t1 != t2)
         return 0;
-
-    if ((t1 & VT_ARRAY)
-        && !(type1->ref->c < 0
-          || type2->ref->c < 0
-          || type1->ref->c == type2->ref->c))
-            return 0;
 
     /* test more complicated cases */
     bt1 = t1 & VT_BTYPE;
     if (bt1 == VT_PTR) {
         type1 = pointed_type(type1);
         type2 = pointed_type(type2);
-        if (unqualified && (t1 & VT_ARRAY))
-            return compare_types(type1, type2, 1);
         return is_compatible_types(type1, type2);
     } else if (bt1 == VT_STRUCT) {
         return (type1->ref == type2->ref);
@@ -2921,6 +2917,43 @@ static int compare_types(CType *type1, CType *type2, int unqualified)
     } else {
         return 1;
     }
+}
+
+/* A known constant bound takes precedence over a VLA bound, and both
+   take precedence over an unknown bound. */
+static int array_bound_rank(CType *type)
+{
+    if (type->t & VT_VLA)
+        return 1;
+    return type->ref->c < 0 ? 0 : 2;
+}
+
+/* Combine bounds along compatible pointer and array types. Each level
+   may get its bound from a different operand. */
+static CType *composite_array_bounds(CType *ret, CType *a, CType *b)
+{
+    CType ct, *e;
+
+    if (a->ref == b->ref
+        || (a->t & VT_BTYPE) != VT_PTR
+        || (b->t & VT_BTYPE) != VT_PTR
+        ) {
+        *ret = *b;
+        return ret;
+    }
+
+    if ((a->t & VT_ARRAY_MASK) && (b->t & VT_ARRAY_MASK)
+        && array_bound_rank(a) > array_bound_rank(b)) {
+        CType *tmp = a;
+        a = b;
+        b = tmp;
+    }
+
+    *ret = *b;
+    e = composite_array_bounds(&ct, pointed_type(a), pointed_type(b));
+    if (e->t != b->ref->type.t || e->ref != b->ref->type.ref)
+        ret->ref = sym_push(SYM_FIELD, e, 0, b->ref->c);
+    return ret;
 }
 
 #define CMP_OP 'C'
@@ -2974,9 +3007,9 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
             CType *pt2 = pointed_type(type2);
             int pbt1 = pt1->t & VT_BTYPE;
             int pbt2 = pt2->t & VT_BTYPE;
-            int newquals, copied = 0;
-            if (pbt1 != VT_VOID && pbt2 != VT_VOID
-                && !compare_types(pt1, pt2, 1/*unqualif*/)) {
+            int compatible = pbt1 != VT_VOID && pbt2 != VT_VOID
+                && compare_types(pt1, pt2, 1/*unqualif*/);
+            if (pbt1 != VT_VOID && pbt2 != VT_VOID && !compatible) {
                 if (op != '?' && op != CMP_OP)
                   ret = 0;
                 else
@@ -2986,35 +3019,22 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
                      : "pointer type mismatch in comparison('%s' and '%s')");
             }
             if (op == '?') {
-                /* pointers to void get preferred, otherwise the
-                   pointed to types minus qualifs should be compatible */
+                CType *pt, ct; int quals;
+
+                quals = type_qualifiers(pt1) | type_qualifiers(pt2);
                 type = *((pbt1 == VT_VOID) ? type1 : type2);
-                /* combine qualifs */
-                newquals = type_qualifiers(pt1) | type_qualifiers(pt2);
-                if ((~type_qualifiers(pointed_type(&type))) & newquals)
-                  {
-                    /* copy the pointer target symbol */
-                    type.ref = sym_push(SYM_FIELD, &type.ref->type,
-                                        0, type.ref->c);
-                    copied = 1;
-                    parse_btype_qualify(pointed_type(&type), newquals);
-                  }
-                /* pointers to incomplete arrays get converted to
-                   pointers to completed ones if possible */
-                if (pt1->t & VT_ARRAY
-                    && pt2->t & VT_ARRAY
-                    && pointed_type(&type)->ref->c < 0
-                    && (pt1->ref->c > 0 || pt2->ref->c > 0))
-                  {
-                    if (!copied)
-                      type.ref = sym_push(SYM_FIELD, &type.ref->type,
-                                          0, type.ref->c);
-                    pointed_type(&type)->ref =
-                        sym_push(SYM_FIELD, &pointed_type(&type)->ref->type,
-                                 0, pointed_type(&type)->ref->c);
-                    pointed_type(&type)->ref->c =
-                        0 < pt1->ref->c ? pt1->ref->c : pt2->ref->c;
-                  }
+
+                if (compatible)
+                    pt = composite_array_bounds(&ct, pt1, pt2);
+                else
+                    pt = pointed_type(&type);
+
+                if (quals & ~type_qualifiers(pt))
+                    parse_btype_qualify(pt, quals);
+
+                if (pt->t != type.ref->type.t
+                 || pt->ref != type.ref->type.ref)
+                    type.ref = sym_push(SYM_FIELD, pt, 0, type.ref->c);
             }
         }
         if (op == CMP_OP)
@@ -3594,22 +3614,20 @@ static inline CType *pointed_type(CType *type)
     return &type->ref->type;
 }
 
-static void check_restrict_type(CType *type)
+/* Copy shared array nodes before changing the element qualifiers. */
+static CType *copy_type_refs(CType *type)
 {
-    while ((type->t & VT_BTYPE) == VT_PTR) {
-        if ((type->t & VT_RESTRICT)
-            && (pointed_type(type)->t & VT_BTYPE) == VT_FUNC)
-            tcc_error("restrict-qualified type must be a pointer to object or incomplete type");
+    while (type->t & VT_ARRAY_MASK) {
+        type->ref = sym_push(SYM_FIELD, &type->ref->type, 0, type->ref->c);
         type = pointed_type(type);
     }
-    if (type->t & VT_RESTRICT)
-        tcc_error("restrict-qualified type must be a pointer to object or incomplete type");
+    return type;
 }
 
 /* Array qualifiers are represented on the element type. */
 static int type_qualifiers(CType *type)
 {
-    while (type->t & VT_ARRAY)
+    while (type->t & VT_ARRAY_MASK)
         type = pointed_type(type);
     return type->t & VT_QUAL;
 }
@@ -3643,6 +3661,22 @@ static void cast_error(CType *st, CType *dt)
     type_incompatibility_error(st, dt, "cannot convert '%s' to '%s'");
 }
 
+static int has_const_member(CType *type)
+{
+    Sym *s, *f;
+    if (type->t & VT_ARRAY)
+        return has_const_member(pointed_type(type));
+    if ((type->t & VT_BTYPE) != VT_STRUCT)
+        return 0;
+    s = type->ref;
+    for (f = s->next; f; f = f->next) {
+        if ((type_qualifiers(&f->type) & VT_CONSTANT)
+            || has_const_member(&f->type))
+            return 1;
+    }
+    return 0;
+}
+
 /* verify type compatibility to store vtop in 'dt' type */
 static void verify_assign_cast(CType *dt)
 {
@@ -3652,8 +3686,11 @@ static void verify_assign_cast(CType *dt)
     st = &vtop->type; /* source type */
     dbt = dt->t & VT_BTYPE;
     sbt = st->t & VT_BTYPE;
-    if (dt->t & VT_CONSTANT)
+    if ((dt->t & VT_CONSTANT)
+        || (dbt == VT_STRUCT && has_const_member(dt))
+        )
         tcc_warning("assignment of read-only location");
+
     switch(dbt) {
     case VT_VOID:
         if (sbt != dbt)
@@ -4772,12 +4809,7 @@ static void sym_to_attr(AttributeDef *ad, Sym *s)
    are added to the element type, copied because it could be a typedef. */
 static void parse_btype_qualify(CType *type, int qualifiers)
 {
-    while (type->t & VT_ARRAY) {
-        type->ref = sym_push(SYM_FIELD, &type->ref->type, 0, type->ref->c);
-        type = &type->ref->type;
-    }
-    if (qualifiers & VT_RESTRICT)
-        check_restrict_type(type);
+    type = copy_type_refs(type);
     type->t |= qualifiers;
 }
 
@@ -4936,14 +4968,11 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
             next();
             typespec_found = 1;
             break;
+        case TOK_REGISTER:
+        case TOK_AUTO:
         case TOK_RESTRICT1:
         case TOK_RESTRICT2:
         case TOK_RESTRICT3:
-            t |= VT_RESTRICT;
-            next();
-            break;
-        case TOK_REGISTER:
-        case TOK_AUTO:
             next();
             break;
         case TOK_UNSIGNED:
@@ -4989,12 +5018,19 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
                 t = (t & ~(VT_BTYPE|VT_LONG)) | u;
             }
             continue;
-            /* GNUC typeof */
         case TOK_TYPEOF1:
         case TOK_TYPEOF2:
         case TOK_TYPEOF3:
+        case TOK_TYPEOF_UNQUAL1:
+        case TOK_TYPEOF_UNQUAL2:
+            n = tok;
             next();
             parse_expr_type(&type1);
+            if (type1.t & VT_BITFIELD)
+                tcc_error("typeof applied to a bit-field");
+            if ((n == TOK_TYPEOF_UNQUAL1 || n == TOK_TYPEOF_UNQUAL2)
+                && type_qualifiers(&type1))
+                copy_type_refs(&type1)->t &= ~VT_QUAL;
             /* remove all storage modifiers except typedef */
             type1.t &= ~(VT_STORAGE&~VT_TYPEDEF);
             if (type1.ref) {
@@ -5055,7 +5091,6 @@ the_end:
         t = (t & ~(VT_BTYPE|VT_LONG)) | (VT_DOUBLE|VT_LONG);
 #endif
     type->t = t;
-    check_restrict_type(type);
     return type_found;
 }
 
@@ -5068,13 +5103,6 @@ static inline void convert_parameter_type(CType *pt)
     if ((pt->t & VT_BTYPE) == VT_FUNC) {
         mk_pointer(pt);
     }
-}
-
-/* apply the conversions required for an expression value */
-static inline void convert_expression_type(CType *pt)
-{
-    pt->t &= ~VT_QUAL;
-    convert_parameter_type(pt);
 }
 
 ST_FUNC CString* parse_asm_str(void)
@@ -5220,9 +5248,6 @@ static int post_type(CType *type, AttributeDef *ad, int storage, int td)
 		next();
 		continue;
 	    case TOK_RESTRICT1: case TOK_RESTRICT2: case TOK_RESTRICT3:
-		array_qualifiers |= VT_RESTRICT;
-		next();
-		continue;
 	    case TOK_STATIC:
 	    case '*':
 		next();
@@ -5358,7 +5383,6 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
         case TOK_RESTRICT1:
         case TOK_RESTRICT2:
         case TOK_RESTRICT3:
-            qualifiers |= VT_RESTRICT;
             goto redo;
 	/* XXX: clarify attribute handling */
 	case TOK_ATTRIBUTE1:
@@ -5398,7 +5422,6 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
     }
     post_type(post, ad, post != ret ? 0 : storage,
               td & ~(TYPE_DIRECT|TYPE_ABSTRACT));
-    check_restrict_type(type);
     parse_attribute(ad);
     type->t |= storage;
     return ret;
@@ -5439,6 +5462,9 @@ static void gfunc_param_typed(Sym *func, Sym *arg)
         /* default casting : only need to convert float to double */
         if ((vtop->type.t & VT_BTYPE) == VT_FLOAT) {
             gen_cast_s(VT_DOUBLE);
+        } else if ((vtop->type.t & VT_BTYPE) == VT_STRUCT) {
+            /* Pass the unqualified aggregate value. */
+            vtop->type.t &= ~VT_QUAL;
         } else if (vtop->type.t & VT_BITFIELD) {
             type.t = vtop->type.t & (VT_BTYPE | VT_UNSIGNED);
 	    type.ref = vtop->type.ref;
@@ -6140,7 +6166,8 @@ ST_FUNC void unary(void)
         next();
 	skip('(');
 	expr_type(&controlling_type, expr_eq);
-	convert_expression_type(&controlling_type);
+        controlling_type.t &= ~VT_QUAL;
+	convert_parameter_type(&controlling_type);
 
         nocode_wanted = saved_nocode_wanted;
 
@@ -6851,7 +6878,8 @@ ST_FUNC void gexpr(void)
         } while (tok == ',');
 
         /* convert array & function to pointer */
-        convert_expression_type(&vtop->type);
+        vtop->type.t &= ~VT_QUAL;
+        convert_parameter_type(&vtop->type);
 
         /* make builtin_constant_p((1,2)) return 0 (like on gcc) */
         if ((vtop->r & VT_VALMASK) == VT_CONST && nocode_wanted && !CONST_WANTED)
@@ -8736,6 +8764,15 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                 if (!has_init)
                     sec->sh_type = SHT_NOBITS;
             }
+        } else if (has_init && sec->sh_type == SHT_NOBITS) {
+            sec->sh_type = SHT_PROGBITS;
+            section_realloc(sec, sec->data_offset);
+            if (sym && sym->c) {
+                /* a hack for linux kernels: symbol was already declared
+                   previously without 'has_init' on a new section */
+                addr = elfsym(sym)->st_value;
+                goto do_init;
+            }
         }
 
 #ifdef CONFIG_TCC_BCHECK
@@ -8808,6 +8845,7 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
         cur_scope->vla.loc = addr;
         cur_scope->vla.num++;
     } else if (has_init) {
+ do_init:
         p.sec = sec;
         decl_initializer(&p, type, addr, DIF_FIRST);
         /* patch flexible array member size back to -1, */
@@ -9384,6 +9422,7 @@ static int decl(int l)
                            section keeps its flags, as in GCC */
                         if (ad.new_section)
                             ad.section->sh_flags = text_section->sh_flags;
+                        //tcc_warning("attr.section %s %04x", cur_text_section->name,  cur_text_section->sh_flags);
                     }
                     gen_function(sym);
                 }
