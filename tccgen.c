@@ -158,6 +158,12 @@ static void vpush(CType *type);
 static int gvtst(int inv, int t);
 static void gen_inline_functions(TCCState *s);
 static void free_inline_functions(TCCState *s);
+#ifdef TCC_TARGET_VC4
+static int vc4_inline_call(Sym *s);
+static void vc4_inline_record(struct InlineFunc *fn, AttributeDef *ad);
+static void vc4_inline_count(TCCState *s);
+static struct InlineFunc *vc4_inl_func;
+#endif
 static void skip_or_save_block(TokenString **str);
 static void gv_dup(void);
 static int get_temp_local_var(int size,int align,int *r2);
@@ -1190,6 +1196,7 @@ static void merge_symattr(struct SymAttr *sa, struct SymAttr *sa1)
     sa->packed |= sa1->packed;
     sa->weak |= sa1->weak;
     sa->nodebug |= sa1->nodebug;
+    sa->noinline |= sa1->noinline;
     if (sa1->visibility != STV_DEFAULT) {
 	int vis = sa->visibility;
 	if (vis == STV_DEFAULT
@@ -4136,7 +4143,8 @@ redo:
 	    /* ignored */
             break;
         case TOK_NOINLINE:
-	    /* ignored */
+        case TOK_NOINLINE1:
+            ad->a.noinline = 1;
 	    break;
         case TOK_FORMAT1:
         case TOK_FORMAT2:
@@ -6251,6 +6259,10 @@ special_math_val:
                 "implicit declaration of function '%s'", name);
             s = external_global_sym(t, &func_old_type);
         }
+#ifdef TCC_TARGET_VC4
+        if (tok == '(' && vc4_inline_call(s))
+            return;
+#endif
 
         r = s->r;
         /* A symbol that has a register is a local register variable,
@@ -9185,6 +9197,510 @@ static void gen_function(Sym *sym)
     next();
 }
 
+#ifdef TCC_TARGET_VC4
+/* Inlining (VC4). Every function body of the unit is saved (as static
+   inline functions always were) and generated at the end of the unit, so
+   the calls of each function are counted before any code is made
+   (vc4_inline_count). A call is then replaced by the callee's body when
+   the callee is static and called once (it is not generated at all), or
+   when its body is small (VC4_INLINE_SMALL tokens). A once-called body
+   above VC4_INLINE_ONCE tokens stays a call: its variables would compete
+   with the caller's for r8-r15, which makes more code than the call. The body is replayed
+   as a statement expression:
+
+     ({ R r; P1 a1 = (arg1); ...  { body, a parameter p renamed a1,
+        "return e;" as "{ r = (e); goto l; }" } l: ; r; })
+
+   R and P are typedefs made when the body was saved. The names a1, r, l
+   are new for each expansion, so the arguments cannot see the callee's
+   names. The callee's file-scope names must still mean the same symbols
+   at the call; a call where a local hides one of them is not inlined.
+
+   Two cases make better code: a parameter the body never writes or takes
+   the address of, given a constant or a register variable of the caller
+   (only casts and parentheses around it), is replaced by "((P1) arg)"
+   with no variable; and a body whose only return is its last statement
+   needs no r and no label (its value is the statement expression's last
+   expression). A body "{ return e; }" with every parameter replaced
+   becomes "((R) (e))". */
+
+#define VC4_INLINE_SMALL 12  /* any call: bodies up to this many tokens */
+#define VC4_INLINE_ONCE 60   /* the only call of a static function */
+#define VC4_INLINE_DEPTH 6
+
+static int vc4_inl_seq, vc4_inl_depth, vc4_inl_multi;
+static struct InlineFunc *vc4_inl_active[VC4_INLINE_DEPTH];
+
+static int vc4_inl_name(const char *fmt, int a, int b)
+{
+    char buf[40];
+    snprintf(buf, sizeof buf, fmt, a, b);
+    return tok_alloc_const(buf);
+}
+
+/* a file-scope typedef for 'type', top-level qualifiers removed */
+static int vc4_inl_typedef(CType *type)
+{
+    CType t = *type;
+    int v = vc4_inl_name("__tcc_inl_t%d", ++vc4_inl_seq, 0);
+    t.t &= ~(VT_STORAGE | VT_CONSTANT | VT_VOLATILE);
+    t.t |= VT_TYPEDEF;
+    sym_push(v, &t, 0, 0);
+    return v;
+}
+
+/* the next token at p that is not a line number */
+static int vc4_inl_peek(const int *p)
+{
+    int t;
+    CValue cv;
+    do
+        tok_str_get(&t, &p, &cv);
+    while (t == TOK_LINENUM);
+    return t;
+}
+
+/* the token after the next one */
+static int vc4_inl_peek2(const int *p)
+{
+    int t;
+    CValue cv;
+    do
+        tok_str_get(&t, &p, &cv);
+    while (t == TOK_LINENUM);
+    return vc4_inl_peek(p);
+}
+
+static void vc4_inline_record(struct InlineFunc *fn, AttributeDef *ad)
+{
+    Sym *sym = fn->sym, *sa, *s;
+    const int *p = fn->func_str->str;
+    int t, nt, prev = 0, prev2 = 0, i, n = 0, level = 0, in_ret = 0, rl = 0;
+    int final = 0, first = 0;
+    CValue cv;
+
+    fn->fsym = sym;
+    fn->ok = sym->type.ref->f.func_type == FUNC_NEW
+        && !sym->a.noinline && !ad->a.noinline && !sym->a.weak
+        && !local_stack;
+    for (sa = sym->type.ref->next; sa; sa = sa->next) {
+        if (sa->type.t & (VT_ARRAY | VT_VLA)
+            || (sa->type.t & VT_BTYPE) == VT_FUNC)
+            fn->ok = 0;
+        n++;
+    }
+    if (!fn->ok)
+        return;
+    fn->nparam = n;
+    fn->ptok = tcc_mallocz(4 * (n + 1) * sizeof(int));
+    fn->ptype = fn->ptok + n + 1;
+    fn->paddr = fn->ptype + n + 1;
+    fn->pwritten = fn->paddr + n + 1;
+    for (sa = sym->type.ref->next, i = 0; sa; sa = sa->next, i++) {
+        fn->ptok[i] = sa->v & ~SYM_FIELD;
+        fn->ptype[i] = vc4_inl_typedef(&sa->type);
+    }
+    if ((sym->type.ref->type.t & VT_BTYPE) != VT_VOID)
+        fn->rtype = vc4_inl_typedef(&sym->type.ref->type);
+
+    for (;;) {
+        tok_str_get(&t, &p, &cv);
+        if (t == TOK_EOF || t == 0)
+            break;
+        if (t == TOK_LINENUM)
+            continue;
+        if (fn->ntok++ == 1)
+            first = t;
+        nt = vc4_inl_peek(p);
+        if (t == '{')
+            level++;
+        else if (t == '}')
+            level--;
+        if (t == TOK_RETURN) {
+            fn->nret++, in_ret = 1, rl = 0;
+            if (nt == ';')
+                final = level == 1 && vc4_inl_peek2(p) == '}', in_ret = 0;
+        } else if (in_ret) {
+            if (t == '(' || t == '[' || t == '{')
+                rl++;
+            else if (t == ')' || t == ']' || t == '}')
+                rl--;
+            else if (t == ';' && !rl)
+                final = level == 1 && nt == '}', in_ret = 0;
+        }
+        switch (t) {
+        case TOK_GOTO: case TOK_ASM1: case TOK_ASM2: case TOK_ASM3:
+        case TOK_STATIC: case TOK_STRUCT: case TOK_UNION: case TOK_ENUM:
+        case TOK___FUNCTION__: case TOK___FUNC__: case TOK_alloca:
+        case TOK_builtin_frame_address: case TOK_builtin_return_address:
+            fn->ok = 0;
+        }
+        /* a label: "name :" at the start of a statement */
+        if (t == ':' && prev >= TOK_UIDENT
+            && (prev2 == ';' || prev2 == '{' || prev2 == '}'))
+            fn->ok = 0;
+        if (t >= TOK_UIDENT && prev != '.' && prev != TOK_ARROW) {
+            for (i = 0; i < n && fn->ptok[i] != t; i++)
+                ;
+            if (i < n) {
+                if (prev == '&')
+                    fn->paddr[i] = 1;
+                if (prev == TOK_INC || prev == TOK_DEC || nt == '='
+                    || nt == TOK_INC || nt == TOK_DEC || TOK_ASSIGN(nt))
+                    fn->pwritten[i] = 1;
+            } else if ((s = sym_find(t)) != NULL) {
+                for (i = 0; i < fn->nfree && fn->free_t[i] != t; i++)
+                    ;
+                if (i == fn->nfree) {
+                    fn->free_t = tcc_realloc(fn->free_t, (i + 1) * sizeof(int));
+                    fn->free_s = tcc_realloc(fn->free_s, (i + 1) * sizeof(Sym *));
+                    fn->free_t[i] = t, fn->free_s[i] = s, fn->nfree++;
+                }
+            }
+        }
+        prev2 = prev, prev = t;
+    }
+    fn->tail = fn->nret == 1 && final;
+    fn->pure = fn->tail && first == TOK_RETURN && fn->rtype;
+}
+
+static struct InlineFunc *vc4_inl_find(TCCState *s1, int v)
+{
+    int i;
+    for (i = 0; i < s1->nb_inline_fns; i++)
+        if (s1->inline_fns[i]->fsym && s1->inline_fns[i]->fsym->v == v)
+            return s1->inline_fns[i];
+    return NULL;
+}
+
+/* calls of each function in all saved bodies; any other use of its name
+   (or a reference from data) counts as an address taken */
+static void vc4_inline_count(TCCState *s1)
+{
+    struct InlineFunc *fn, *g;
+    const int *p;
+    int i, t, prev;
+    CValue cv;
+
+    for (i = 0; i < s1->nb_inline_fns; i++) {
+        fn = s1->inline_fns[i];
+        fn->calls = fn->fsym && fn->fsym->c ? -1 : 0;
+    }
+    for (i = 0; i < s1->nb_inline_fns; i++) {
+        fn = s1->inline_fns[i];
+        p = fn->func_str->str;
+        prev = 0;
+        for (;;) {
+            tok_str_get(&t, &p, &cv);
+            if (t == TOK_EOF || t == 0)
+                break;
+            if (t == TOK_LINENUM)
+                continue;
+            if (t >= TOK_UIDENT && prev != '.' && prev != TOK_ARROW
+                && (g = vc4_inl_find(s1, t)) != NULL && g->calls >= 0) {
+                if (vc4_inl_peek(p) == '(')
+                    g->calls++;
+                else
+                    g->calls = -1;
+            }
+            prev = t;
+        }
+    }
+}
+
+static void vc4_inl_append(TokenString *x, TokenString *a)
+{
+    const int *p = a->str, *e = a->str + a->len;
+    int t;
+    CValue cv;
+    while (p < e) {
+        tok_str_get(&t, &p, &cv);
+        tok_str_add_cv(x, t, &cv);
+    }
+}
+
+/* an argument that can replace its parameter: a constant or a register
+   variable of the caller, inside parentheses and casts to the inlining
+   typedefs; *one gets its token */
+static int vc4_inl_simple(TokenString *a)
+{
+    const int *p = a->str, *e = a->str + a->len;
+    int t, n = 0;
+    CValue cv;
+    Sym *s;
+    while (p < e) {
+        tok_str_get(&t, &p, &cv);
+        if (t == TOK_LINENUM || t == '(' || t == ')')
+            continue;
+        if (t >= TOK_UIDENT && (s = sym_find(t)) && (s->type.t & VT_TYPEDEF)
+            && !strncmp(get_tok_str(t, NULL), "__tcc_inl_t", 11))
+            continue;
+        if (n++)
+            return 0;
+        if (t == TOK_CINT || t == TOK_CUINT || t == TOK_CCHAR)
+            continue;
+        if (t >= TOK_UIDENT && (s = sym_find(t)) && s->sym_scope
+            && !(s->type.t & (VT_VOLATILE | VT_ARRAY | VT_TYPEDEF))) {
+            int i;
+            for (i = 0; i < nb_regvar_ids && regvar_ids[i] != t; i++)
+                ;
+            if (i < nb_regvar_ids)
+                continue;
+        }
+        return 0;
+    }
+    return n == 1;
+}
+
+/* at a call of s, with tok the call's '(': replace the call by the body
+   (and parse it as the primary expression), or return 0 with the tokens
+   as they were */
+static int vc4_inline_call(Sym *s)
+{
+    struct InlineFunc *fn;
+    TokenString *all, **arg, *x;
+    const int *p;
+    int i, n, level, once, t, prev, rv, lab, used, in_ret, rlevel, *pv, *sub;
+    int pure, decls;
+    CValue cv;
+
+    if (!tcc_state->inline_functions || nocode_wanted || !local_stack
+        || vc4_inl_depth >= VC4_INLINE_DEPTH
+        || (s->type.t & VT_BTYPE) != VT_FUNC
+        || !(fn = vc4_inl_find(tcc_state, s->v)) || fn->fsym != s || !fn->ok
+        || fn == vc4_inl_func)
+        return 0;
+    for (i = 0; i < vc4_inl_depth; i++)
+        if (vc4_inl_active[i] == fn)
+            return 0;
+    once = fn->ntok <= VC4_INLINE_ONCE && fn->calls == 1 && !vc4_inl_multi
+        && !s->c && (s->type.t & VT_STATIC);
+    if (!once && fn->ntok > VC4_INLINE_SMALL)
+        return 0;
+    for (i = 0; i < fn->nfree; i++)
+        if (sym_find(fn->free_t[i]) != fn->free_s[i])
+            return 0;
+
+    /* the arguments, each as tokens; 'all' keeps the call as it was */
+    n = fn->nparam;
+    arg = tcc_mallocz((n + 1) * sizeof *arg);
+    all = tok_str_alloc();
+    tok_str_add_tok(all);
+    next();
+    i = tok == ')' ? 0 : 1;
+    if (i)
+        arg[0] = tok_str_alloc();
+    level = 0;
+    while (level || tok != ')') {
+        if (tok == TOK_EOF)
+            tcc_error("unexpected end of file");
+        if (!level && tok == ',') {
+            if (i++ < n)
+                arg[i - 1] = tok_str_alloc();
+        } else {
+            if (tok == '(' || tok == '[' || tok == '{')
+                level++;
+            else if (tok == ')' || tok == ']' || tok == '}')
+                level--;
+            if (i <= n)
+                tok_str_add_tok(arg[i - 1]);
+        }
+        tok_str_add_tok(all);
+        next();
+    }
+    tok_str_add_tok(all);
+    if (i != n) {
+        /* not as many arguments as parameters: the normal call reports it */
+        for (i = 0; i < n; i++)
+            if (arg[i])
+                tok_str_free(arg[i]);
+        tcc_free(arg);
+        tok_str_add(all, 0);
+        begin_macro(all, 1);
+        next();
+        return 0;
+    }
+    tok_str_free(all);
+
+    /* the expansion */
+    x = tok_str_alloc();
+    pv = tcc_malloc(2 * (n + 1) * sizeof(int));
+    sub = pv + n + 1;
+    decls = 0;
+    for (i = 0; i < n; i++) {
+        sub[i] = !fn->pwritten[i] && !fn->paddr[i] && vc4_inl_simple(arg[i]);
+        decls += !sub[i];
+    }
+    pure = fn->pure && !decls;
+    i = ++vc4_inl_seq;
+    rv = fn->rtype && !fn->tail ? vc4_inl_name("__tcc_inl%d_r", i, 0) : 0;
+    lab = vc4_inl_name("__tcc_inl%d_l", i, 0);
+    tok_str_add(x, '(');
+    if (!pure) {
+        tok_str_add(x, '{');
+        if (rv) {
+            tok_str_add(x, fn->rtype);
+            tok_str_add(x, rv);
+            tok_str_add(x, ';');
+            if (nb_regvar_ids < REGVAR_MAX)
+                regvar_ids[nb_regvar_ids++] = rv;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (sub[i])
+            continue;
+        pv[i] = vc4_inl_name("__tcc_inl%d_%d", vc4_inl_seq, i);
+        tok_str_add(x, fn->ptype[i]);
+        tok_str_add(x, pv[i]);
+        tok_str_add(x, '=');
+        tok_str_add(x, '(');
+        vc4_inl_append(x, arg[i]);
+        tok_str_add(x, ')');
+        tok_str_add(x, ';');
+        if (!fn->paddr[i] && nb_regvar_ids < REGVAR_MAX)
+            regvar_ids[nb_regvar_ids++] = pv[i];
+    }
+
+    p = fn->func_str->str;
+    level = used = in_ret = rlevel = prev = 0;
+    for (;;) {
+        tok_str_get(&t, &p, &cv);
+        if (t == TOK_EOF || t == 0)
+            break;
+        if (t == TOK_LINENUM) {
+            tok_str_add_cv(x, t, &cv);
+            continue;
+        }
+        if (pure && level == 0 && t == '{') {
+            /* "{ return e; }" as "(R) (e)": drop '{' 'return' */
+            level = 1;
+            do
+                tok_str_get(&t, &p, &cv);
+            while (t == TOK_LINENUM);
+            tok_str_add(x, '(');
+            tok_str_add(x, fn->rtype);
+            tok_str_add(x, ')');
+            tok_str_add(x, '(');
+            in_ret = 1, rlevel = 0, prev = '(';
+            continue;
+        }
+        if (t == TOK_RETURN && !in_ret) {
+            if (vc4_inl_peek(p) == ';') {
+                do
+                    tok_str_get(&t, &p, &cv);
+                while (t == TOK_LINENUM);
+                /* a return right before the body's '}' falls through */
+                if (level != 1 || vc4_inl_peek(p) != '}') {
+                    tok_str_add(x, TOK_GOTO);
+                    tok_str_add(x, lab);
+                    tok_str_add(x, ';');
+                    used = 1;
+                }
+                prev = ';';
+                continue;
+            }
+            if (fn->tail) {
+                /* the last statement: its value ends the expression */
+                if (fn->rtype) {
+                    tok_str_add(x, '(');
+                    tok_str_add(x, fn->rtype);
+                    tok_str_add(x, ')');
+                }
+            } else {
+                tok_str_add(x, '{');
+                if (rv) {
+                    tok_str_add(x, rv);
+                    tok_str_add(x, '=');
+                }
+            }
+            tok_str_add(x, '(');
+            in_ret = 1, rlevel = 0;
+            prev = '(';
+            continue;
+        }
+        if (in_ret && !rlevel && t == ';') {
+            tok_str_add(x, ')');
+            if (pure) {
+                /* the body's '}' follows: drop it, the ')' closes */
+                do
+                    tok_str_get(&t, &p, &cv);
+                while (t == TOK_LINENUM);
+                break;
+            }
+            tok_str_add(x, ';');
+            if (!fn->tail) {
+                if (level != 1 || vc4_inl_peek(p) != '}') {
+                    tok_str_add(x, TOK_GOTO);
+                    tok_str_add(x, lab);
+                    tok_str_add(x, ';');
+                    used = 1;
+                }
+                tok_str_add(x, '}');
+            }
+            in_ret = 0;
+            prev = ';';
+            continue;
+        }
+        if (t == '(' || t == '[' || t == '{')
+            rlevel++;
+        else if (t == ')' || t == ']' || t == '}')
+            rlevel--;
+        if (t == '{')
+            level++;
+        else if (t == '}')
+            level--;
+        if (t >= TOK_UIDENT && prev != '.' && prev != TOK_ARROW) {
+            for (i = 0; i < n && t != fn->ptok[i]; i++)
+                ;
+            if (i < n && sub[i]) {
+                tok_str_add(x, '(');
+                tok_str_add(x, '(');
+                tok_str_add(x, fn->ptype[i]);
+                tok_str_add(x, ')');
+                vc4_inl_append(x, arg[i]);
+                tok_str_add(x, ')');
+                prev = ')';
+                continue;
+            }
+            if (i < n)
+                t = pv[i];
+        }
+        tok_str_add_cv(x, t, &cv);
+        prev = t;
+    }
+    if (!pure) {
+        if (used) {
+            tok_str_add(x, lab);
+            tok_str_add(x, ':');
+            tok_str_add(x, ';');
+        }
+        if (rv) {
+            tok_str_add(x, rv);
+            tok_str_add(x, ';');
+        }
+        tok_str_add(x, '}');
+    }
+    tok_str_add(x, ')');
+    tok_str_add(x, 0);
+    for (i = 0; i < n; i++)
+        tok_str_free(arg[i]);
+    tcc_free(arg);
+    tcc_free(pv);
+
+    /* parse it in place of the call */
+    i = vc4_inl_multi;
+    if (!once)
+        vc4_inl_multi = 1;
+    vc4_inl_active[vc4_inl_depth++] = fn;
+    begin_macro(x, 1);
+    next();
+    unary();
+    vc4_inl_depth--;
+    vc4_inl_multi = i;
+    return 1;
+}
+#endif
+
 static void gen_inline_functions(TCCState *s)
 {
     Sym *sym;
@@ -9192,21 +9708,45 @@ static void gen_inline_functions(TCCState *s)
     struct InlineFunc *fn;
 
     tcc_open_bf(s, ":inline:", 0);
+#ifdef TCC_TARGET_VC4
+    vc4_inline_count(s);
+#endif
     /* iterate while inline function are referenced */
     do {
         inline_generated = 0;
         for (i = 0; i < s->nb_inline_fns; ++i) {
             fn = s->inline_fns[i];
             sym = fn->sym;
-            if (sym && (sym->c || !(sym->type.t & VT_INLINE))) {
+            if (sym && (sym->c || !(sym->type.t & VT_INLINE)
+#ifdef TCC_TARGET_VC4
+                        /* a deferred static function only if used */
+                        ) && (sym->c || !fn->deferred
+                              || !(sym->type.t & VT_STATIC)
+                              || sym->type.ref->f.func_ctor
+                              || sym->type.ref->f.func_dtor
+#endif
+                        )) {
                 /* the function was used or forced (and then not internal):
                    generate its code and convert it to a normal function */
                 fn->sym = NULL;
                 tccpp_putfile(fn->filename);
+#ifdef TCC_TARGET_VC4
+                /* a copy: the saved body stays for inlining */
+                begin_macro(tok_str_copy(fn->func_str), 1);
+#else
                 begin_macro(fn->func_str, 1);
+#endif
                 next();
                 cur_text_section = text_section;
+#ifdef TCC_TARGET_VC4
+                if (fn->sec)
+                    cur_text_section = fn->sec;
+                vc4_inl_func = fn;
+#endif
                 gen_function(sym);
+#ifdef TCC_TARGET_VC4
+                vc4_inl_func = NULL;
+#endif
                 end_macro();
 
                 inline_generated = 1;
@@ -9222,8 +9762,16 @@ static void free_inline_functions(TCCState *s)
     /* free tokens of unused inline functions */
     for (i = 0; i < s->nb_inline_fns; ++i) {
         struct InlineFunc *fn = s->inline_fns[i];
+#ifdef TCC_TARGET_VC4
+        /* generated from a copy, so the saved body is always ours */
+        tok_str_free(fn->func_str);
+        tcc_free(fn->ptok);
+        tcc_free(fn->free_t);
+        tcc_free(fn->free_s);
+#else
         if (fn->sym)
             tok_str_free(fn->func_str);
+#endif
     }
     dynarray_reset(&s->inline_fns, &s->nb_inline_fns);
 }
@@ -9400,14 +9948,27 @@ static int decl(int l)
                 /* static inline functions are just recorded as a kind
                    of macro. Their code will be emitted at the end of
                    the compilation unit only if they are used */
-                if (sym->type.t & VT_INLINE) {
+                if ((sym->type.t & VT_INLINE)
+#ifdef TCC_TARGET_VC4
+                    || tcc_state->inline_functions
+#endif
+                    ) {
                     struct InlineFunc *fn;
-                    fn = tcc_malloc(sizeof *fn + strlen(file->filename));
+                    fn = tcc_mallocz(sizeof *fn + strlen(file->filename));
                     strcpy(fn->filename, file->filename);
                     fn->sym = sym;
                     dynarray_add(&tcc_state->inline_fns,
 				 &tcc_state->nb_inline_fns, fn);
                     skip_or_save_block(&fn->func_str);
+#ifdef TCC_TARGET_VC4
+                    fn->deferred = !(sym->type.t & VT_INLINE);
+                    fn->sec = ad.section;
+                    if (!fn->sec && sym->type.ref->f.func_sect)
+                        fn->sec = tcc_state->sections[sym->type.ref->f.func_sect];
+                    if (fn->sec && ad.new_section)
+                        fn->sec->sh_flags = text_section->sh_flags;
+                    vc4_inline_record(fn, &ad);
+#endif
                 } else {
                     /* compute text section */
                     cur_text_section = text_section;
