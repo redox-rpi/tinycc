@@ -520,7 +520,8 @@ struct SymAttr {
     dllimport   : 1,
     addrtaken   : 1,
     nodebug     : 1,
-    xxxx        : 2; /* not used */
+    noinline    : 1, /* attribute((noinline)) */
+    xxxx        : 1; /* not used */
 };
 
 /* function attributes or temporary attributes for parsing */
@@ -695,6 +696,22 @@ typedef struct AttributeDef {
 typedef struct InlineFunc {
     TokenString *func_str;
     Sym *sym;
+#ifdef TCC_TARGET_VC4
+    /* inlining at the call (VC4, see vc4_inline_call): every function
+       body of the unit is saved and generated at its end */
+    Sym *fsym;          /* the function, kept after sym is cleared */
+    Section *sec;       /* its text section */
+    int deferred;       /* not an inline function: generated if not static */
+    int ok;             /* may be inlined */
+    int ntok;           /* body size in tokens */
+    int calls;          /* calls in the unit's bodies, -1: address taken */
+    int rtype;          /* typedef token of the return type, 0 for void */
+    int nparam, *ptok, *ptype, *paddr, *pwritten; /* parameters: tokens,
+                           typedefs, address taken, written */
+    int nret, tail, pure; /* returns; the only one is last; { return e; } */
+    int nfree, *free_t; /* file-scope names in the body, and their */
+    Sym **free_s;       /* symbols when the body was saved */
+#endif
     char filename[1];
 } InlineFunc;
 
@@ -769,6 +786,7 @@ struct TCCState {
     unsigned char ms_bitfields; /* if true, emulate MS algorithm for aligning bitfields */
     unsigned char reverse_funcargs; /* if true, evaluate last function arg first */
     unsigned char gnu89_inline; /* treat 'extern inline' like 'static inline' */
+    unsigned char inline_functions; /* VC4: inline small and once-called functions */
     unsigned char unwind_tables; /* create eh_frame section */
 
     /* warning switches */
@@ -1405,6 +1423,9 @@ ST_FUNC void tok_str_free(TokenString *s);
 ST_FUNC void tok_str_free_str(int *str);
 ST_FUNC void tok_str_add(TokenString *s, int t);
 ST_FUNC void tok_str_add_tok(TokenString *s);
+ST_FUNC void tok_str_add_cv(TokenString *s, int t, CValue *cv);
+ST_FUNC void tok_str_get(int *t, const int **pp, CValue *cv);
+ST_FUNC TokenString *tok_str_copy(TokenString *s);
 ST_INLN void define_push(int v, int macro_type, int *str, Sym *first_arg);
 ST_FUNC void define_undef(Sym *s);
 ST_INLN Sym *define_find(int v);
