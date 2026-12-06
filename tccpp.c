@@ -1157,6 +1157,26 @@ ST_FUNC void tok_str_add_tok(TokenString *s)
     tok_str_add2(s, tok, &tokc);
 }
 
+/* tok_str_add2() and tok_get() for tccgen.c (VC4 inlining) */
+ST_FUNC void tok_str_add_cv(TokenString *s, int t, CValue *cv)
+{
+    tok_str_add2(s, t, cv);
+}
+
+static inline void tok_get(int *t, const int **pp, CValue *cv);
+ST_FUNC void tok_str_get(int *t, const int **pp, CValue *cv)
+{
+    tok_get(t, pp, cv);
+}
+
+ST_FUNC TokenString *tok_str_copy(TokenString *s)
+{
+    TokenString *c = tok_str_alloc();
+    memcpy(tok_str_realloc(c, s->len), s->str, s->len * sizeof(int));
+    c->len = s->len;
+    return c;
+}
+
 /* like tok_str_add2(), add a space if needed */
 static void tok_str_add2_spc(TokenString *s, int t, CValue *cv)
 {
