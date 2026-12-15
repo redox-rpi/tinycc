@@ -755,6 +755,7 @@ struct TCCState {
     unsigned char rdynamic; /* if true, all symbols are exported */
     unsigned char symbolic; /* if true, resolve symbols in the current module first */
     unsigned char znodelete; /* Set DF_1_NODELETE in dynamic section */
+    unsigned char noexecstack; /* Force a non-executable PT_GNU_STACK */
     unsigned char filetype; /* file type for compilation (NONE,C,ASM) */
     unsigned char optimize; /* only to #define __OPTIMIZE__ */
     unsigned char option_pthread; /* -pthread option */
@@ -926,6 +927,7 @@ struct TCCState {
     Section *eh_frame_section;
     Section *eh_frame_hdr_section;
     unsigned long eh_start;
+    unsigned char eh_frame_ended;
     /* debug sections */
     Section *stab_section;
     Section *dwarf_info_section;

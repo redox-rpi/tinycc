@@ -167,6 +167,15 @@ ST_FUNC void tccelf_delete(TCCState *s1)
 ST_FUNC void tccelf_begin_file(TCCState *s1)
 {
     Section *s; int i;
+#if TCC_EH_FRAME
+    /* Only the last translation unit needs a zero terminator.  Remove
+       the one added by the previous file before new FDEs are emitted. */
+    if (s1->eh_frame_ended) {
+        s1->eh_frame_ended = 0;
+        if (eh_frame_section->data_offset >= 4)
+            eh_frame_section->data_offset -= 4;
+    }
+#endif
     for (i = 1; i < s1->nb_sections; i++) {
         s = s1->sections[i];
         s->sh_offset = s->data_offset;
@@ -1131,8 +1140,12 @@ ST_FUNC void relocate_syms(TCCState *s1, Section *symtab, int do_resolve)
                 tcc_error_noabort("unresolved reference to '%s'", name);
 
         } else if (sh_num < SHN_LORESERVE) {
+            Section *sec = s1->sections[sym->st_shndx];
             /* add section base */
-            sym->st_value += s1->sections[sym->st_shndx]->sh_addr;
+            sym->st_value += sec->sh_addr;
+            /* TLS symbol values in .dynsym are offsets in the TLS block */
+            if (do_resolve == 2 && (sec->sh_flags & SHF_TLS))
+                sym->st_value -= s1->tls_start;
         }
     found: ;
     }
@@ -1383,6 +1396,13 @@ static struct sym_attr * put_got_entry(TCCState *s1, int dyn_reloc_type,
 	       so the types serves as a marker for later (and is retained
 	       also for the final output, which is okay because then the
 	       got is just normal data).  */
+#ifdef TCC_TARGET_X86_64
+	    if (dyn_reloc_type == R_X86_64_TPOFF64) {
+		/* stash the symbol index in the addend */
+		put_elf_reloca(s1->dynsym, s1->got, got_offset,
+			       R_X86_64_TPOFF64, 0, sym_index);
+	    } else
+#endif
 	    put_elf_reloc(s1->dynsym, s1->got, got_offset, R_RELATIVE,
 			  sym_index);
 	} else {
@@ -1415,6 +1435,29 @@ static struct sym_attr * put_got_entry(TCCState *s1, int dyn_reloc_type,
 
     return attr;
 }
+
+#ifdef TCC_TARGET_X86_64
+/* GOT entry for initial-exec TLS */
+static void put_tls_got_entry(TCCState *s1, int sym_index)
+{
+    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+    struct sym_attr *attr = get_sym_attr(s1, sym_index, 1);
+
+    if (attr->got_offset)
+        return;
+    if (s1->output_type == TCC_OUTPUT_MEMORY) {
+        if (s1->nb_errors == 0)
+            tcc_error_noabort("thread-local storage not supported with -run");
+        return;
+    }
+    if (!(s1->output_type & TCC_OUTPUT_DYN) && sym->st_shndx != SHN_UNDEF) {
+        attr->got_offset = s1->got->data_offset;
+        section_ptr_add(s1->got, PTR_SIZE);
+    } else {
+        put_got_entry(s1, R_X86_64_TPOFF64, sym_index);
+    }
+}
+#endif
 
 /* build GOT and PLT entries */
 /* Two passes because R_JMP_SLOT should become first. Some targets
@@ -1537,8 +1580,13 @@ redo:
             if (!s1->got)
                 got_sym = build_got(s1);
 
-            if (gotplt_entry == BUILD_GOT_ONLY)
+            if (gotplt_entry == BUILD_GOT_ONLY) {
+#ifdef TCC_TARGET_X86_64
+                if (type == R_X86_64_GOTTPOFF)
+                    put_tls_got_entry(s1, sym_index);
+#endif
                 continue;
+            }
 
             attr = put_got_entry(s1, reloc_type, sym_index);
 
@@ -2040,7 +2088,16 @@ static void fill_local_got_entries(TCCState *s1)
     if (!s1->got->reloc)
         return;
     for_each_elem(s1->got->reloc, 0, rel, ElfW_Rel) {
-	if (ELFW(R_TYPE)(rel->r_info) == R_RELATIVE) {
+	int type = ELFW(R_TYPE)(rel->r_info);
+#ifdef TCC_TARGET_X86_64
+	if (type == R_X86_64_TPOFF64 && ELFW(R_SYM)(rel->r_info) == 0) {
+	    int sym_index = rel->r_addend;
+	    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
+	    rel->r_addend = sym->st_value - s1->tls_start;
+	    continue;
+	}
+#endif
+	if (type == R_RELATIVE) {
 	    int sym_index = ELFW(R_SYM) (rel->r_info);
 	    ElfW(Sym) *sym = &((ElfW(Sym) *) symtab_section->data)[sym_index];
 	    struct sym_attr *attr = get_sym_attr(s1, sym_index, 0);
@@ -2128,6 +2185,12 @@ static void bind_exe_dynsyms(TCCState *s1, int is_PIE)
                     }
                     put_elf_reloc(s1->dynsym, bss_section,
                                   offset, R_COPY, index);
+                } else if (type == STT_TLS) {
+                    int dynindex = put_elf_sym(s1->dynsym, 0, esym->st_size,
+                                               ELFW(ST_INFO)(STB_GLOBAL, STT_TLS),
+                                               0, SHN_UNDEF, name);
+                    index = sym - (ElfW(Sym) *) symtab_section->data;
+                    get_sym_attr(s1, index, 1)->dyn_index = dynindex;
                 }
             } else if (sym->st_shndx == SHN_UNDEF) {
                 /* STB_WEAK undefined symbols are accepted */
@@ -2425,6 +2488,8 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
     addr_t addr, tmp, align, s_align, base;
     ElfW(Phdr) *ph = NULL, *ph2;
     int i, f, n, phnum, phfill, execstack = 0;
+    /* An explicit -z noexecstack overrides all input .note.GNU-stack flags. */
+    int stack_flags = s1->noexecstack ? SHF_ALLOC : s1->seen_execstack;
     int file_offset;
 
     /* compute number of program headers */
@@ -2443,7 +2508,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         d->ehfr = phnum++;
     if (d->relro)
         d->relro = phnum++;
-    if (s1->seen_execstack)
+    if (stack_flags)
         execstack = phnum++;
     d->phnum = phnum;
     d->phdr = tcc_mallocz(phnum * sizeof(ElfW(Phdr)));
@@ -2563,7 +2628,7 @@ static int layout_sections(TCCState *s1, int *sec_order, struct dyn_inf *d)
         fill_phdr(&d->phdr[1], PT_INTERP, d->interp);
     if (execstack) {
         ph = fill_phdr(&d->phdr[execstack], PT_GNU_STACK, NULL);
-        ph->p_flags = PF_R | PF_W | (s1->seen_execstack & SHF_EXECINSTR ? PF_X : 0);
+        ph->p_flags = PF_R | PF_W | (stack_flags & SHF_EXECINSTR ? PF_X : 0);
         ph->p_align = 16;
     }
     if (phfill) {

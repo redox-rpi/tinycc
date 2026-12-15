@@ -838,6 +838,9 @@ static int tcc_compile(TCCState *s1, int filetype, const char *str, int fd)
                 tccgen_compile(s1);
             }
             tccelf_end_file(s1);
+#if TCC_EH_FRAME
+            tcc_eh_frame_end(s1);
+#endif
         }
     }
     tccgen_finish(s1);
@@ -1523,6 +1526,12 @@ static int tcc_set_linker(TCCState *s, const char *optarg)
             ignoring = 1;
         } else if (link_option(&o, "z=")) {
             ignoring = 1;
+#ifdef TCC_TARGET_UNIX
+            if (!strcmp(o.arg, "noexecstack")) {
+                s->noexecstack = 1;
+                ignoring = 0;
+            }
+#endif
         } else if (link_option(&o, "L:")) {
             tcc_add_library_path(s, o.arg);
         } else if (link_option(&o, "l:")) {
