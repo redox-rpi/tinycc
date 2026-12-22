@@ -1,18 +1,18 @@
 # TinyCC with a VideoCore IV (VPU) backend
 
-Fork of TinyCC `mob` (base 70adbb12) for the redox-rpi open Pi firmware.
+VideoCore IV backend of this TinyCC fork, for the redox-rpi open Pi firmware.
 Decisions and licence: [docs/vc4-decisions.md](docs/vc4-decisions.md);
 the parts of the backend: [docs/vc4-components.md](docs/vc4-components.md).
 
-**State: spike.** Integer subset (load/store, arithmetic, compares,
+What it covers: the integer subset (load/store, arithmetic, compares,
 branches, calls, frames, variadic functions, struct return), a VC4
 assembler for `.S` files and inline asm, and TCC's own linker. The
 firmware's whole `bootcode.bin` (C and `.S`) is compiled, assembled and
 linked by `vc4-tcc` alone (`-nostdlib -static -Wl,-Ttext=0x80000000
 -Wl,--oformat=binary`), given a bootcode that uses `__start_X`/`__stop_X`
-section symbols instead of linker-script ones (rpi-open-firmware `fat-boot`
-a8bcbe7 or later; Pi test: pi-tests row 358, passed).
-No float, `long long`, struct arguments or VLAs yet.
+section symbols instead of linker-script ones (rpi-open-firmware branch
+`fat-boot`; tested on the Pi). Not covered: float, `long long`, struct
+arguments and VLAs.
 `vc4-tcc -c` writes ELF objects (`EM_VIDEOCORE3`, RELA) that also link with
 `vc4-elf-ld` from the vc4-toolchain. TCC has no linker scripts: no VMA/LMA
 split, no `ASSERT`; `-Wl,-Map=FILE` writes the final section and symbol
@@ -77,7 +77,7 @@ different checksum count as mismatches, and the program is kept
 (`KEEP=dir`) for reduction with creduce. Results: one JSON line, printed
 last and appended to `OUT=file`:
 
-    {"kind":"csmith","date":…,"week":"2026-W46","tinycc":"<head>","csmith":"<version>",
+    {"kind":"csmith","date":…,"week":"<ISO week>","tinycc":"<head>","csmith":"<version>",
      "seed":…,"programs":…,"same":…,"mismatches":…,"unsupported":…,"timeouts":…,
      "host_failures":…,"resim_gaps":…,"kept":"<dir>"}
 
@@ -96,14 +96,14 @@ runs 1,000 programs (seed from the ISO week, `TIMEOUT=30`) and appends the
 JSON line to `tcc.jsonl` in redox-rpi/pi-tests. Kept mismatches are
 reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
-## Code size and speed (branch `vc4-opt`, experiment)
+## Code size and speed
 
-| | before (`vc4` dbee1ac0) | step 1 (3e88adad) | step 2: register variables | GCC 6.2.1 `-Os` |
+| | before | step 1 | step 2: register variables | VC4 GCC `-Os` |
 |---|---|---|---|---|
 | bootcode text | 24,856 (1.71×) | 22,362 (1.54×) | 21,524 (1.48×) | 14,526 |
 | `bootcode.bin` (TCC link) | 24,972 | 22,472 | 21,636 | 14,584 |
 | resim, `fat.c` loading the FAT32 test card (`fat-sim.sh BENCH=1`) | 65.0 M insns (5.4×) | 49.6 M (4.1×) | 18.7 M (1.55×) | 12.1 M |
-| Pi, `fl START.ELF` (3 MB) | 9.43 s (2.56×, row 371) | 8.18 s (2.22×, row 371) | 4.18 s (1.14×, row 383) | 3.69 s (3.68 s in row 383) |
+| Pi, `fl START.ELF` (3 MB) | 9.43 s (2.56×) | 8.18 s (2.22×) | 4.18 s (1.14×) | 3.69 s |
 
 What changed:
 - loops: the `for` increment and the loop condition are compiled after the
@@ -168,7 +168,7 @@ added to `VideoCoreIVExecute.hpp`, locally).
   applies to the function's later definition (GCC does this; TCC put the
   code in `.text`), and a section that gets function code is marked
   executable.
-- `tccgen.c` (branch `vc4-opt`): loops with the condition at the end, for
+- `tccgen.c`: loops with the condition at the end, for
   VC4 or with `-DTCC_LOOP_ROTATE` (native `make test` passes with it; such
   a TCC builds itself reproducibly when both stages get the define:
   `make test`'s `tccb` compiles stage 2 without `--extra-cflags`, so with
