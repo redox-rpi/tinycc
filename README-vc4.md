@@ -10,8 +10,8 @@ assembler for `.S` files and inline asm, and TCC's own linker. The
 firmware's whole `bootcode.bin` (C and `.S`) is compiled, assembled and
 linked by `vc4-tcc` alone (`-nostdlib -static -Wl,-Ttext=0x80000000
 -Wl,--oformat=binary`), given a bootcode that uses `__start_X`/`__stop_X`
-section symbols instead of linker-script ones (rpi-open-firmware branch
-`fat-boot`; tested on the Pi). Not covered: float, `long long`, struct
+section symbols instead of linker-script ones, and the result boots on
+the Pi. Not covered: float, `long long`, struct
 arguments and VLAs.
 `vc4-tcc -c` writes ELF objects (`EM_VIDEOCORE3`, RELA) that also link with
 `vc4-elf-ld` from the vc4-toolchain. TCC has no linker scripts: no VMA/LMA
@@ -45,29 +45,26 @@ tests/vc4/bootcode-build.sh /path/to/rpi-open-firmware /path/to/prefix/bin/vc4-e
 tests/vc4/abi-sim.sh /path/to/prefix/bin/vc4-elf- /path/to/vc4emul
 tests/vc4/asm-test.sh /path/to/prefix/bin/vc4-elf-
 tests/vc4/fat-sim.sh /path/to/rpi-open-firmware /path/to/prefix/bin/vc4-elf- /path/to/vc4emul
-tests/vc4/fb-sim.sh /path/to/rpi-open-firmware-release-0.1 /path/to/prefix/bin/vc4-elf- /path/to/vc4emul
+tests/vc4/fb-sim.sh /path/to/rpi-open-firmware /path/to/prefix/bin/vc4-elf- /path/to/vc4emul
 ```
 
-vc4emul comes from resim (github.com/puppeh/resim, the vc4-toolchain
-submodule). With CMake 4 and a current g++ it needs
-`-DCMAKE_POLICY_VERSION_MINIMUM=3.5` and a compiler wrapper that adds
-`-include cstdint -include cstring -include cassert`. Two resim gaps
-matter here: its `asr` returns 1 for every negative value (`||` for `|`
-in `libresim/src/videocore/VideoCoreIVExecute.hpp`, case `OP_ASR`), and
-even with that fixed a shift by 0 of a negative value gives -1
-(`0xffffffff << 32`); replace the case's body with
-`registers.setRegister(rd, (uint32_t)((int32_t)a >> (b & 31)));` before
-building (abi-test's `asr0` line fails without it). It has no `ldsb`, so vc4-tcc loads signed
-bytes with `ldb` and `signext r,7`; `signext` needs redox-rpi/resim#2
-(resim sign-extended from bit n-1). resim also lacks `switch` and
-`bitflip #imm`: newlib's `printf` and GCC's `fat.c` do not run there.
-`stm r6-r7,lr` stores lr at the top in resim; vc4-tcc's variadic
-prologue therefore saves r6, r7 and lr one by one.
+The firmware checkouts and the toolchain are those pinned in
+`tests/vc4/ci/pins.sh`; the `vc4` workflow runs exactly these steps.
+
+vc4emul comes from [redox-rpi/resim](https://github.com/redox-rpi/resim),
+our fork of resim, at the revision in `tests/vc4/ci/pins.sh`. The fork
+builds with current g++ and CMake, executes `asr`, `bitflip`, `switch`,
+`abs`, `mulhd.uu` and `signext` as the VPU does, and has an instruction
+counter (`VC4EMUL_COUNT`, used by `BENCH=1`) and a pc profile
+(`VC4EMUL_PROF`, used by `fat-sim.sh PROF=dir`). It has no `ldsb`, so
+vc4-tcc loads signed bytes with `ldb` and `signext r,7`. `stm r6-r7,lr`
+stores lr at the top in resim; vc4-tcc's variadic prologue therefore saves
+r6, r7 and lr one by one.
 
 ## Differential test with random programs (csmith)
 
-`tests/vc4/csmith-diff.sh <vc4-prefix> <vc4emul> [count]` (tinycc#3,
-WBS 2.15 point 4): csmith writes programs in the supported integer subset
+`tests/vc4/csmith-diff.sh <vc4-prefix> <vc4emul> [count]`
+([#3](https://github.com/redox-rpi/tinycc/issues/3)): csmith writes programs in the supported integer subset
 (`--no-float --no-longlong --no-math64 --no-bitfields --no-packed-struct`);
 each is built by host gcc and by vc4-tcc, the vc4-tcc build runs in
 resim, and the `checksum =` lines must be the same. Programs vc4-tcc
@@ -85,8 +82,8 @@ Other knobs: `CSMITH`, `CSMITH_INC` (csmith.h), `SEED`, `JOBS` (default
 nproc), `TIMEOUT` (default 10 s per run). resim runs about 20 M VC4
 instructions per second per core. Before a mismatch becomes a bug, build
 the program with vc4-elf-gcc too (`-fno-jump-tables`, in resim where it
-has no `ldsb`): when GCC's build agrees with TCC's, it is a resim gap (the
-first run found `asr` by 0 that way). csmith itself is not part of this
+has no `ldsb`): when GCC's build agrees with TCC's, it is a resim gap.
+csmith itself is not part of this
 repository.
 
 Weekly run: `tests/vc4/csmith-weekly.sh`, started by the systemd user
@@ -96,31 +93,15 @@ runs 1,000 programs (seed from the ISO week, `TIMEOUT=30`) and appends the
 JSON line to `tcc.jsonl` in redox-rpi/pi-tests. Kept mismatches are
 reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
-## Code size and speed
+## Optimisations
 
-| | before | step 1 | step 2: register variables | VC4 GCC `-Os` |
-|---|---|---|---|---|
-| bootcode text | 24,856 (1.71×) | 22,362 (1.54×) | 21,524 (1.48×) | 14,526 |
-| `bootcode.bin` (TCC link) | 24,972 | 22,472 | 21,636 | 14,584 |
-| resim, `fat.c` loading the FAT32 test card (`fat-sim.sh BENCH=1`) | 65.0 M insns (5.4×) | 49.6 M (4.1×) | 18.7 M (1.55×) | 12.1 M |
-| Pi, `fl START.ELF` (3 MB) | 9.43 s (2.56×) | 8.18 s (2.22×) | 4.18 s (1.14×) | 3.69 s |
-
-What changed:
+What vc4-tcc does beyond TinyCC's usual code:
 - loops: the `for` increment and the loop condition are compiled after the
   body (tokens saved), the condition as "jump back if true"; a short
   condition (up to 8 tokens) also at the top as the entry test, a longer
-  one is reached by a jump on entry. One jump per iteration instead of
-  three. A lone `x++` increment becomes `++x`. Expressions with `enum`,
-  `struct`, `union` or `{` keep TCC's usual order (scope rules).
-- r7 points 64 bytes below the frame top, so the first 16 local words use
-  the 16-bit `ld/st rd,(r7+off)` form.
-- constants: every ALU op uses its `#simm16` or `#imm32` form; `and`/`or`
-  with one-bit masks become 16-bit `bmask`/`bset`/`bclr`.
-- globals: one 48-bit `ld/st rd,(pc+sym)` (R_VC4_PCREL27), as GCC does.
-- `st rX,(r7+n)` directly followed by `ld rY,(r7+n)` (no label between)
-  becomes `mov rY,rX` or nothing.
-
-Step 2:
+  one is reached by a jump on entry. A lone `x++` increment becomes `++x`.
+  Expressions with `enum`, `struct`, `union` or `{` keep TCC's usual order
+  (scope rules).
 - register variables: before a function is compiled, its body's tokens
   are scanned (then replayed); names are weighted by use, ×8 per loop
   level, and the 8 heaviest that are not file-scope names, never follow a
@@ -130,32 +111,36 @@ Step 2:
   `stm r6-r(7+n),lr`, the epilogue's `ldm` likewise, so a function without
   them costs nothing. None in variadic functions, functions with stack
   arguments or with inline asm.
-- `x++`/`--x` on a register variable is one `add`; a store into one
-  retargets the instruction that computed the value (`add r9,r9,r1`, not
-  `add r0,r9,r1; mov r9,r0`); a cast lvalue such as `(uint8_t)v` reads the
-  low bits.
-- `p[i]` for bytes: no `i*1` (whose rvalue conversion copied i), and
-  `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
-- the loop bottom `add rd,#i; cmp rd,rs; b<cc>` becomes GCC's
-  `addcmpb<cc> rd,#i,rs,top` (or `b<cc> rd,rs,top`).
-- the frame's `add sp,#-size` is the 4-byte `#simm16` form (frames up to
-  32 KB).
+- leaf functions (no call in the body): parameters and locals stay in
+  r0-r3 with no saves; a function that does not use its frame gets no
+  frame set-up.
+- `*p++` loads and stores use the post-increment forms
+  (`ldb r1,(r9++)`); `x++`/`--x` on a register variable is one `add`; a
+  store into one retargets the instruction that computed the value.
+- compare and branch are fused (`b<cc> ra,rb/#imm,target`), and the loop
+  bottom `add rd,#i; cmp; b<cc>` becomes `addcmpb<cc> rd,#i,rs,top`.
+- idioms: `-(x & 1)` is `signext rd,ra,0`; `(uint16_t)x` and `(uint8_t)x`
+  are `bmask`; `and`/`or` with one-bit masks are `bmask`/`bset`/`bclr`.
+- constants: every ALU op uses its `#simm16` or `#imm32` form; globals are
+  one 48-bit `ld/st rd,(pc+sym)` (R_VC4_PCREL27), as GCC does.
+- frame: r7 points 64 bytes below the frame top, so the first 16 local
+  words use the 16-bit `ld/st rd,(r7+off)` form; `add sp,#-size` is the
+  4-byte `#simm16` form; `st rX,(r7+n)` directly followed by
+  `ld rY,(r7+n)` becomes `mov rY,rX` or nothing.
+- `p[i]` for bytes: `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
 
-GCC's copy loop in `fat_load` is 3 instructions per byte, TCC's was 14 and
-is 6 now (a post-increment copy and the index add remain: GCC strength-
-reduces both pointers to one index).
+How far this is from GCC, and what could come next, is in
+[docs/vc4-optimisations.md](docs/vc4-optimisations.md) and
+[#16](https://github.com/redox-rpi/tinycc/issues/16). The numbers come from
+the tests: `bootcode-build.sh` prints the code size per file against GCC
+`-Os` and `-O2` (and with `FUNCS=n` per function), `fat-sim.sh BENCH=1`
+and `fb-sim.sh BENCH=1` print instruction counts; the CI log of the `vc4`
+workflow shows all of them.
 
 `tests/vc4/tests2-diff.sh` runs TinyCC's tests/tests2 programs in resim,
-compiled by this vc4-tcc and by an older reference build, and compares
-the outputs (70 run, 59 of them also match the host's `.expect`; the rest
-use floats, `long long` division or more of printf than sim-rt has).
-`fat-sim.sh PROF=dir` prints instructions per function (needs a vc4emul
-that writes a pc histogram to `$VC4EMUL_PROF`; local patch).
-
-`fat-sim.sh BENCH=1` needs a vc4emul that prints its instruction count
-(`insns: N` on stderr when `VC4EMUL_COUNT` is set; local patch of
-`vc4emul/main.cpp`), and GCC's `fat.c` needs `bitflip` (`OP_BCHG`, one line
-added to `VideoCoreIVExecute.hpp`, locally).
+compiled by this vc4-tcc and by an older reference build, and compares the
+outputs; programs that use floats, `long long` division or more of printf
+than sim-rt has are left out.
 
 ## Changes outside the VC4 files
 
