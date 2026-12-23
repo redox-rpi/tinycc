@@ -1457,31 +1457,35 @@ static int vc4_relax_map(int x, int *sav)
     return x - sav[lo];
 }
 
-/* Loop heads off 32-byte boundaries. On the Pi's VPU a loop whose first
-   instruction straddles a 32-byte boundary runs measurably slower (pi-tests
-   1204, 1206: the same crc32 loop 13 % slower in `fb` when its 4-byte head
-   sat at offset 30). The function [start, end) is the last code in the
-   section; head[i] are its loop heads (targets of backward branches),
-   weight[i] their weight. It moves by the even shift 0..30 that leaves the
-   least weight straddling; the gap before it is filled with nops and never
-   runs. Its relocations and symbol move with it. */
+/* Loops off 32-byte boundaries. On the Pi's VPU a loop with an
+   instruction that straddles a 32-byte boundary runs measurably slower
+   (pi-tests 1204, 1206, 1207: the same crc32 loop 13 % slower in `fb`
+   with its 4-byte head at offset 30 of a 32-byte block, 6 % with its
+   second instruction there). The function [start, end) is the last code
+   in the section; loop i runs from head[i] to tail[i] (the end of its
+   backward branch), weight[i] its weight. The function moves by the even
+   shift 0..30 that leaves the least weight of loop instructions
+   straddling; the gap before it is filled with nops and never runs. Its
+   relocations and symbol move with it. */
 static int vc4_insn_len(unsigned h)
 {
-    return h < 0x8000 ? 2 : h < 0xe000 ? 4 : h < 0xf000 ? 6 : 10;
+    return h < 0x8000 ? 2 : h < 0xe000 ? 4 : h < 0xf800 ? 6 : 10;
 }
 
-static void vc4_align_loops(int *head, int *weight, int n, int start, int end)
+static void vc4_align_loops(int *head, int *tail, int *weight, int n,
+                            int start, int end)
 {
     unsigned char *d;
-    int s, i, best = 0, bestw = -1, w;
+    int s, i, best = 0, bestw = -1, w, a, len;
     ElfW_Rel *rel;
 
     for (s = 0; s < 32; s += 2) {
-        for (i = w = 0; i < n; i++) {
-            int len = vc4_insn_len(read16le(cur_text_section->data + head[i]));
-            if (((head[i] + s) & 31) + len > 32)
-                w += weight[i];
-        }
+        for (i = w = 0; i < n; i++)
+            for (a = head[i]; a < tail[i]; a += len) {
+                len = vc4_insn_len(read16le(cur_text_section->data + a));
+                if (((a + s) & 31) + len > 32)
+                    w += weight[i];
+            }
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
         if (w == 0)
@@ -1511,7 +1515,7 @@ static void vc4_relax(void)
 {
     unsigned char *d = cur_text_section->data, *old;
     int i, j, n, changed, end = ind, *sav, done = 0, nh = 0;
-    int *head = NULL, *weight = NULL;
+    int *head = NULL, *tail, *weight;
     ElfW(Sym) *sym;
     ElfW_Rel *rel;
 
@@ -1707,8 +1711,9 @@ static void vc4_relax(void)
 fail:
     /* loop heads, at their new addresses if the code was rewritten; a
        loop inside k others weighs 4^k */
-    head = tcc_malloc(2 * nb_brs * sizeof *head + 1);
-    weight = head + nb_brs;
+    head = tcc_malloc(3 * nb_brs * sizeof *head + 1);
+    tail = head + nb_brs;
+    weight = tail + nb_brs;
     for (i = 0; i < nb_brs; i++) {
         VC4Br *b = &brs[i];
         int k = 0;
@@ -1719,13 +1724,15 @@ fail:
                 && brs[j].pos > b->pos && brs[j].tgt <= brs[j].pos)
                 k++;
         head[nh] = done ? vc4_relax_map(b->tgt, sav) : b->tgt;
+        tail[nh] = done ? vc4_relax_map(vc4_br_start(b), sav) + vc4_br_len(b)
+                        : vc4_br_end(b);
         weight[nh++] = 1 << (2 * (k < 8 ? k : 8));
     }
     tcc_free(sav);
 reset:
     nb_brs = 0;
     if (nh)
-        vc4_align_loops(head, weight, nh, fn_start, ind);
+        vc4_align_loops(head, tail, weight, nh, fn_start, ind);
     tcc_free(head);
     if (ind != end) {
         lc.end = li.end = la.end = st_end = -1;
