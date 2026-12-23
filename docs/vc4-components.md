@@ -135,6 +135,15 @@ in `rts`.
   for functions with inline asm, debug or coverage code or labels whose
   address is taken. The loop-end test also uses the `#imm` form. An
   unconditional jump to the next instruction is dropped.
+- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)):
+  after relaxation, `vc4_align_loops` moves a function by 0–30 bytes
+  (nops before it, never run) so that its tight loops sit well in the
+  VPU's 32-byte fetch blocks. A tight loop is innermost, at most 32 bytes,
+  has no call and no access to a fixed address (hardware polling). Best is
+  a loop that ends exactly at a block end, next a head in the first half
+  of a block. The `.text` of an object is 32-byte aligned only if it has
+  such a loop. The rule and its Pi measurements are in
+  [vc4-decisions.md](vc4-decisions.md).
 - *Idioms* (#16): `-x` is `neg`, `-(x & 1)` is `signext rd,ra,0`,
   `(x << c) >> c` is `bmask`/`signext`, signed byte loads and casts are
   `ldb` + `signext r,7`.

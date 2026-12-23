@@ -1474,15 +1474,20 @@ static int vc4_relax_map(int x, int *sav)
     return x - sav[lo];
 }
 
-/* Loop placement. On the Pi's VPU the same loop runs measurably slower
-   with its head in the second half of a 32-byte block or with an
-   instruction straddling a block boundary (pi-tests 1204-1208: crc32 13 %
-   slower in `fb` with its head at offset 30, 6 % at 26 or 28). The function [start, end) is the last code
-   in the section; loop i runs from head[i] to tail[i] (the end of its
-   backward branch), weight[i] its weight, negative for an innermost
-   loop (only those count for a late head). The function moves by the even
-   shift 0..30 that leaves the least weight of late heads and straddling
-   loop instructions; the gap before it is filled with nops and never runs. Its
+/* Loop placement (tinycc #40). On the Pi's VPU a tight loop (innermost,
+   at most 32 bytes, no call, no access to a fixed address) runs at a
+   speed that depends on where it sits in its 32-byte fetch block
+   (pi-tests 1204-1215). crc32's 22-byte loop in `fb` 1080p: 3.11 s when
+   it ends exactly at a block end, 3.16-3.21 s with its head at 2..14,
+   3.31 s at 18..26, 3.51 s at 30. memset's 16-byte loop: 19 % slower
+   with its head at 30, equal elsewhere; memcpy is memory-bound and does
+   not change. The function [start, end) is the last code in the section;
+   loop i runs from head[i] to tail[i] (the end of its backward branch),
+   weight[i] its weight, negative for an innermost loop without fixed-
+   address access (vc4_relax). Each tight loop scores 0 if it ends at a
+   block end, 1 with its head in the first half, 4 otherwise, times its
+   weight; the function moves by the smallest even shift 0..30 with the
+   least score. The gap before it is filled with nops and never runs; its
    relocations and symbol move with it. */
 static int vc4_insn_len(unsigned h)
 {
@@ -1493,7 +1498,7 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
                             int start, int end)
 {
     unsigned char *d;
-    int s, i, best = 0, bestw = -1, w, a, len;
+    int s, i, best = 0, bestw = -1, w, a, len, hp, ep;
     ElfW_Rel *rel;
 
     /* tight: innermost (negative weight, see vc4_relax), at most 32
@@ -1526,29 +1531,10 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
 
     for (s = 0; s < 32; s += 2) {
         for (i = w = 0; i < n; i++) {
-            /* a jump back fetches the head's 32-byte block: the head in
-               its second half is slower (pi-tests 1208: fl 4.11 s with
-               crc32's head at offset 2..14, 4.16-4.21 s at 26..30) */
-            /* only tight loops: in a longer one the fetch at the head is
-               a small part of a pass */
-            /* a tight loop is fastest when it ends exactly at the end of
-               a 32-byte block, next when its head is in the first half
-               of one (pi-tests 1213, crc32's 22-byte loop in fb: 3.11 s
-               ending at the block end, 3.16-3.21 s with the head at
-               2..14, 3.31 s at 18..26, 3.51 s at 30) */
-            if (weight[i] < 0) {
-                int h = (head[i] + s) & 31, e = (tail[i] + s) & 31;
-                w -= weight[i] * (e == 0 ? 0 : h <= 14 ? 1 : 4);
-            }
-#ifdef VC4_ALIGN_STRADDLE
-            for (a = head[i]; a < tail[i]; a += len) {
-                len = vc4_insn_len(read16le(cur_text_section->data + a));
-                if (((a + s) & 31) + len > 32)
-                    w += weight[i] < 0 ? -weight[i] : weight[i];
-            }
-#else
-            (void)a, (void)len, (void)tail;
-#endif
+            if (weight[i] > 0)
+                continue;
+            hp = (head[i] + s) & 31, ep = (tail[i] + s) & 31;
+            w -= weight[i] * (ep == 0 ? 0 : hp <= 14 ? 1 : 4);
         }
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
