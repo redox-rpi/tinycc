@@ -382,6 +382,23 @@ static int vc4_opreg(SValue *sv)
     return -1;
 }
 
+/* a widening cast of a char, short or _Bool register variable (as for
+   the integer promotions): its register already holds the value
+   extended, so it is the cast's value, with no copy (as for
+   vc4_indir_regvar, the variable is not written before the value is
+   used) */
+ST_FUNC int vc4_widen_regvar(void)
+{
+    int r = vc4_regvar_of(vtop);
+    if (r < 0 || nocode_wanted)
+        return 0;
+    vtop->r = r;
+    vtop->r2 = VT_CONST;
+    vtop->c.i = 0;
+    vtop->sym = NULL;
+    return 1;
+}
+
 /* indir() of a register variable p: *p is an lvalue in p's register,
    with no copy (p is not written before the lvalue is used: that would
    be an unsequenced access in C) */
@@ -670,7 +687,9 @@ ST_FUNC void gen_fill_nops(int bytes)
    "op rV,..": the last instruction that computed a fresh register is
    remembered here, and store() emits it again with rV as target. */
 
-enum { LA_ALU = 1, LA_ALUI, LA_ADD48, LA_MOVI, LA_MOV };
+/* LA_LD: a load, size code in b; LA_SYM: "mov rd,#sym" (a relocation
+   at pos, so it is patched in place) */
+enum { LA_ALU = 1, LA_ALUI, LA_ADD48, LA_MOVI, LA_MOV, LA_LD, LA_SYM };
 static struct { int pos, end, rd, kind, op, a, b; int32_t c; } la = { -1, -1 };
 
 static void la_set(int pos, int rd, int kind, int op, int a, int b, int32_t c)
@@ -694,6 +713,11 @@ static int la_retarget(int r, int rv)
     case LA_ADD48: vc4_add48(rv, la.a, la.c); break;
     case LA_MOVI: vc4_mov_imm(rv, la.c); break;
     case LA_MOV: vc4_mov_reg(rv, la.a); break;
+    case LA_LD: vc4_ldst(la.b, rv, la.a, la.c); break;
+    case LA_SYM:
+        write16le(cur_text_section->data + la.pos, 0xe800 | rv);
+        ind = la.end;
+        break;
     }
     la.end = -1;
     return 1;
@@ -995,13 +1019,17 @@ ST_FUNC void load(int r, SValue *sv)
             vc4_ldst(VC4_LDB, r, base, off);
             vc4_alu16i(VC4_SIGNEXT, r, 7);
         } else {
+            int pos = ind;
             vc4_ldst(sz, r, base, off);
+            la_set(pos, r, LA_LD, VC4_MOV, base, sz, off);
         }
     } else if (v == VT_CONST) {
         if (is_float(sv->type.t))
             tcc_error("VC4: floating point not supported yet");
         if (fr & VT_SYM) {
+            int pos = ind;
             vc4_sym_addr(r, sv->sym, fc);
+            la_set(pos, r, LA_SYM, VC4_MOV, 0, 0, 0);
         } else {
             int pos = ind;
             vc4_mov_imm(r, fc);
@@ -1067,7 +1095,10 @@ ST_FUNC void store(int r, SValue *sv)
                extended at once */
             /* (a cast to the variable's type may still be pending:
                VT_MUSTCAST; the extension below is that cast) */
-            if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r && la.end == ind
+            if (sv == vtop - 1 && vtop->r == r && la.kind == LA_LD
+                && la.b == dsz && la_retarget(r, rv)) {
+                ;   /* loaded straight into the variable */
+            } else if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r && la.end == ind
                 && la.rd == r && la.kind == LA_MOVI && vc4_label_ind != ind
                 && !nocode_wanted) {
                 int32_t c = la.c;

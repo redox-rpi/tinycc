@@ -256,6 +256,32 @@ static int asm_regs(int n)
     return s + t;
 }
 
+/* char, short and _Bool register variables widened to int (the integer
+   promotions) are used in their register, with no copy: the variable
+   written while its promoted value is still in use */
+static int widen_regs(int n)
+{
+    unsigned char c = (unsigned char)(n * 37);
+    signed char d = (signed char)(n * -29);
+    short h = (short)(n * -1000);
+    _Bool b = n & 1;
+    int t = 0, k;
+    for (k = 0; k < 6; k++) {
+        t += c * 3 + d - h + (b ? 7 : 11);
+        t ^= (c << 3) | (d >> 1);
+        c = c * 5 + c;               /* the old value on both sides */
+        d = (signed char)(d - (d >> 2) + id(d));
+        h = (short)(h + c - d);
+        t += (c > d) + (h < 0) + (d < 0 ? d : -d);
+        t += id(c) + id(d) + id(h) + id(b);
+        t += c++;
+        t += c + d--;
+        t += d;
+        b = !b;
+    }
+    return t + c + d + h + b;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -284,4 +310,5 @@ void run_tests(void)
     a = regs14(3); b = regs16(5); c = regs14(-7); d = regs16(-1);
     printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
     printf("asm_regs %d\n", asm_regs(10));
+    printf("widen_regs %d %d %d\n", widen_regs(3), widen_regs(-5), widen_regs(200));
 }
