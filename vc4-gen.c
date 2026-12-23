@@ -568,7 +568,9 @@ static int vc4_accsz(CType *type, int is_store)
     int bt = type->t & VT_BTYPE;
     int uns = (type->t & VT_UNSIGNED) || bt == VT_BOOL;
 
-    if (bt == VT_PTR || bt == VT_FUNC)
+    /* a long long moves one word at a time: tccgen.c spills and loads
+       its register pair with two accesses of its type (as on ARM) */
+    if (bt == VT_PTR || bt == VT_FUNC || bt == VT_LLONG)
         size = 4;
     switch (size) {
     case 1: return is_store ? VC4_STB : uns ? VC4_LDB : VC4_LDSB;
@@ -1266,6 +1268,21 @@ ST_FUNC void gfunc_call(int nb_args)
     if (fn_leaf)
         tcc_error("VC4: internal: a call in %s, taken as a leaf function", funcname);
     vc4_inc_flush_sv(NULL);
+    /* a long long argument is two words, low first, in the next two
+       registers with no alignment, split between r5 and the stack when
+       it starts in r5 (as GCC does): it becomes two int arguments */
+    for (i = 0; i < nb_args; i++) {
+        int k = nb_args - i - 1;   /* arguments after it */
+        if ((vtop[1 + i - nb_args].type.t & VT_BTYPE) != VT_LLONG)
+            continue;
+        vrotb(k + 1);
+        lexpand();          /* low, high on top */
+        vrott(k + 2);       /* high before the later arguments */
+        vrott(k + 2);       /* low before high */
+        nb_args++, i++;
+    }
+    nreg = nb_args < 6 ? nb_args : 6;
+    stack = (nb_args - nreg) * 4;
     for (i = 0; i < nb_args; i++)
         vc4_check_arg_type(&vtop[1 + i - nb_args].type);
 
@@ -1359,7 +1376,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     regvar_off_func = 0;
     for (i = (func_vt.t & VT_BTYPE) == VT_STRUCT, sym = func_type->ref;
          (sym = sym->next) != NULL; i++)
-        ;
+        if ((sym->type.t & VT_BTYPE) == VT_LLONG)
+            i++;   /* two words */
     regvar_off_func = i > 6;
     sym = func_type->ref;
     i = func_vt.t & VT_BTYPE;
@@ -1380,6 +1398,34 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         n++;
     }
     while ((sym = sym->next) != NULL) {
+        if ((sym->type.t & VT_BTYPE) == VT_LLONG) {
+            /* two words, low first, in the next two registers; one
+               starting in r5 has its high word on the stack (as GCC) */
+            if (n >= 6) {
+                gfunc_set_param(sym, addr, 0);
+                addr += 8;
+            } else if (func_regsave) {
+                /* r0-r5 and the stack arguments lie in one row */
+                gfunc_set_param(sym, 12 + 4 * n, 0);
+                if (n == 5)
+                    addr += 4;
+                n += 2;
+            } else {
+                loc = (loc - 8) & -8;
+                vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
+                if (n < 6) {
+                    vc4_ldst(VC4_ST, n++, FP, loc + 4 + VC4_FP_BIAS);
+                } else {
+                    vc4_ldst(VC4_LD, TREG_R6, FP, addr + VC4_FP_BIAS);
+                    vc4_ldst(VC4_ST, TREG_R6, FP, loc + 4 + VC4_FP_BIAS);
+                    r6_used = 1;
+                    addr += 4;
+                    n++;
+                }
+                gfunc_set_param(sym, loc, 0);
+            }
+            continue;
+        }
         vc4_check_arg_type(&sym->type);
         if (n < 6 && func_regsave) {
             gfunc_set_param(sym, 12 + 4 * n++, 0);
@@ -1914,6 +1960,28 @@ ST_FUNC void gen_opi(int op)
     case '|': vop = VC4_OR; break;
     case '^': vop = VC4_EOR; break;
     case '*': vop = VC4_MUL; break;
+    case TOK_UMULL: {
+        /* unsigned 32x32 -> 64: "mulhd.uu hi,a,b; mul lo,a,b". a and b
+           stay unchanged: tccgen's long long multiply uses them again */
+        int a, b, hi, lo;
+        gv2(RC_INT, RC_INT);
+        a = vtop[-1].r, b = vtop->r;
+        hi = get_reg(RC_INT);
+        vc4_alu32(VC4_MULHD_UU, VC4_AL, hi, a, b);
+        vtop->r2 = hi;   /* busy for the next get_reg */
+        lo = get_reg(RC_INT);
+        vtop->r2 = VT_CONST;
+        /* get_reg spills the oldest value first, never a or b here */
+        if (vtop[-1].r != a || vtop->r != b)
+            tcc_error("VC4: internal: UMULL operand spilled");
+        vc4_alu32(VC4_MUL, VC4_AL, lo, a, b);
+        a = lo;
+        la.end = -1;
+        vtop--;
+        vtop->r = a;
+        vtop->r2 = hi;
+        return;
+    }
     case TOK_SHL: vop = VC4_SHL; break;
     case TOK_SHR: vop = VC4_LSR; break;
     case TOK_SAR: vop = VC4_ASR; break;

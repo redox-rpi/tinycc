@@ -282,6 +282,20 @@ static int widen_regs(int n)
     return t + c + d + h + b;
 }
 
+/* long long arguments to GCC code (ll_mix, ll_split in abi-main.c) and
+   the 32x32 -> 64 multiply */
+unsigned long long ll_mix(int a, unsigned long long b, int c, int d, int e,
+                          unsigned long long f);
+unsigned long long ll_split(int a, int b, int c, int d, int e, unsigned long long f);
+static unsigned ll_calls(unsigned x)
+{
+    unsigned long long m = (unsigned long long)x * (x + 12345u);
+    unsigned long long r = ll_mix(1, m, 2, 3, 4, m + 0x123456789ull);
+    unsigned long long s = ll_split(5, 6, 7, 8, 9, m * 7);
+    return (unsigned)m ^ (unsigned)(m >> 32) ^ (unsigned)r ^ (unsigned)(r >> 32)
+           ^ (unsigned)s ^ (unsigned)(s >> 32);
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -311,4 +325,5 @@ void run_tests(void)
     printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
     printf("asm_regs %d\n", asm_regs(10));
     printf("widen_regs %d %d %d\n", widen_regs(3), widen_regs(-5), widen_regs(200));
+    printf("ll_calls %u %u %u\n", ll_calls(3), ll_calls(0x89abcdefu), ll_calls(0xffffffffu));
 }

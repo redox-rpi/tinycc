@@ -1,0 +1,11 @@
+# Register values for tests/vc4/boot-sim.sh (VC4EMUL_MMIO_FIXED of resim):
+# bus address, value (hex). Registers not listed read 0, ~0, 0, ...
+#
+# SDRAM controller SD_MR: done, no timeout, read data 0x10 (bits 16-23):
+# mode registers MR5 (vendor) and MR8 (128 MB, the RAM resim has)
+0x7ee00090 0x80100000
+# SDRAM PHY DLL status (sdram.c waits for 3)
+0x7ee06020 0x3
+# HVS DISPSTAT: hdmi.c reads it twice as printf arguments, whose order
+# C leaves open (GCC and TCC differ), so one fixed value
+0x7e400004 0x0

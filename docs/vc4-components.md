@@ -148,8 +148,15 @@ in `rts`.
   `(x << c) >> c` is `bmask`/`signext`, signed byte loads and casts are
   `ldb` + `signext r,7`.
 
-Not supported yet: float, `long long` beyond what the firmware needs,
-struct arguments, VLAs.
+`long long` (rpi-open-firmware #66, the GPU monitor's 64-bit counters
+and divisions): as GCC, an argument is two words, low first, in the next
+two registers with no alignment, split between r5 and the stack when it
+starts in r5; the result is in r0:r1. `+` and `-` work without a carry
+flag (the carry is `R < L1`), `*` uses `mulhd.uu` for the high word,
+division calls libgcc's helpers. Struct copies call `memcpy`, as GCC's
+code does (the firmware has no `memmove`).
+
+Not supported yet: float, struct arguments, VLAs.
 
 ## vc4-asm.c: assembler and inline asm
 
@@ -225,6 +232,7 @@ resim runs about 20 M VC4 instructions per second per core.
 | `fb-sim.sh` (+ `fb-sim-main.c`) | the firmware's frame buffer pattern and `crc32` (B3s of #13), built by TCC and by GCC `-Os`, in resim must print what a host build prints; `BENCH=1` counts instructions |
 | `fat-sim.sh` (+ `fat-sim-main.c`) | the firmware's `fat.c` from TCC reads FAT16 and FAT32 card images in resim; `BENCH=1` counts instructions, `PROF=dir` per function |
 | `bootcode-build.sh` | the firmware's whole `bootcode/` from TCC, sizes against GCC; `LINK=tcc` also links it with TCC and checks `linker.ld`'s limits (12 KB stack, trampoline ≤ 2 KB) on the map |
+| `boot-sim.sh` (+ `boot-sim.mmio`) | rpi-open-firmware's bootcode boots in resim, built by GCC and with TCC objects, and must print the same: the monitor build with the GPU monitor's files from TCC (rof #66) runs `v3d`, `v3dpc`, `regs`, `hdmistat`, `bs`, `temp`; the release build, all from TCC, up to its `M1 done` line. resim models no clocks, SDRAM, V3D or HVS: `boot-sim.mmio` fixes the registers the boot needs, other registers toggle 0/~0 so every wait ends, so the outputs are no real chip's, only the same for both compilers |
 | `tests2-diff.sh` | TinyCC's own test programs (tests/tests2) in resim, compiled by this build and by a reference build; outputs must match |
 | `csmith-diff.sh` | random programs from csmith in the integer subset, host gcc against vc4-tcc in resim, checksums must match; one JSON line per run for the KPIs (tinycc#3) |
 | `csmith-reduce.sh` | shrinks a mismatching csmith program with creduce to a small case for an issue |

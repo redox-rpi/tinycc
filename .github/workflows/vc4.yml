@@ -87,3 +87,7 @@ jobs:
       run: |
         git -C rof worktree add -q "$RUNNER_TEMP/rof-fb" "$FB_REV"
         BENCH=1 tests/vc4/fb-sim.sh "$RUNNER_TEMP/rof-fb" "$P" "$E"
+    - name: boot-sim (GPU monitor, rpi-open-firmware #66)
+      run: |
+        git -C rof worktree add -q "$RUNNER_TEMP/rof-gm" "$GPUMON_REV"
+        tests/vc4/boot-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"
