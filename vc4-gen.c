@@ -1457,15 +1457,15 @@ static int vc4_relax_map(int x, int *sav)
     return x - sav[lo];
 }
 
-/* Loops off 32-byte boundaries. On the Pi's VPU a loop with an
-   instruction that straddles a 32-byte boundary runs measurably slower
-   (pi-tests 1204, 1206, 1207: the same crc32 loop 13 % slower in `fb`
-   with its 4-byte head at offset 30 of a 32-byte block, 6 % with its
-   second instruction there). The function [start, end) is the last code
+/* Loop placement. On the Pi's VPU the same loop runs measurably slower
+   with its head in the second half of a 32-byte block or with an
+   instruction straddling a block boundary (pi-tests 1204-1208: crc32 13 %
+   slower in `fb` with its head at offset 30, 6 % at 26 or 28). The function [start, end) is the last code
    in the section; loop i runs from head[i] to tail[i] (the end of its
-   backward branch), weight[i] its weight. The function moves by the even
-   shift 0..30 that leaves the least weight of loop instructions
-   straddling; the gap before it is filled with nops and never runs. Its
+   backward branch), weight[i] its weight, negative for an innermost
+   loop (only those count for a late head). The function moves by the even
+   shift 0..30 that leaves the least weight of late heads and straddling
+   loop instructions; the gap before it is filled with nops and never runs. Its
    relocations and symbol move with it. */
 static int vc4_insn_len(unsigned h)
 {
@@ -1480,12 +1480,18 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
     ElfW_Rel *rel;
 
     for (s = 0; s < 32; s += 2) {
-        for (i = w = 0; i < n; i++)
+        for (i = w = 0; i < n; i++) {
+            /* a jump back fetches the head's 32-byte block: the head in
+               its second half is slower (pi-tests 1208: fl 4.11 s with
+               crc32's head at offset 2..14, 4.16-4.21 s at 26..30) */
+            if (weight[i] < 0 && ((head[i] + s) & 31) > 14)
+                w -= weight[i];
             for (a = head[i]; a < tail[i]; a += len) {
                 len = vc4_insn_len(read16le(cur_text_section->data + a));
                 if (((a + s) & 31) + len > 32)
-                    w += weight[i];
+                    w += weight[i] < 0 ? -weight[i] : weight[i];
             }
+        }
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
         if (w == 0)
@@ -1723,10 +1729,17 @@ fail:
             if (j != i && brs[j].kind != BR_DEL && brs[j].tgt <= b->tgt
                 && brs[j].pos > b->pos && brs[j].tgt <= brs[j].pos)
                 k++;
+        for (j = 0; j < nb_brs; j++)   /* another loop inside this one? */
+            if (j != i && brs[j].kind != BR_DEL && brs[j].tgt <= brs[j].pos
+                && brs[j].tgt >= b->tgt && brs[j].pos < b->pos)
+                break;
         head[nh] = done ? vc4_relax_map(b->tgt, sav) : b->tgt;
         tail[nh] = done ? vc4_relax_map(vc4_br_start(b), sav) + vc4_br_len(b)
                         : vc4_br_end(b);
-        weight[nh++] = 1 << (2 * (k < 8 ? k : 8));
+        weight[nh] = 1 << (2 * (k < 8 ? k : 8));
+        if (j == nb_brs)
+            weight[nh] = -weight[nh];
+        nh++;
     }
     tcc_free(sav);
 reset:
