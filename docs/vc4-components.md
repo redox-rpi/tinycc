@@ -69,16 +69,31 @@ A leaf function with nothing to save has no `stm`/`ldm` at all and ends
 in `rts`.
 
 **Optimisations** (all inside the backend unless noted):
-- *Register variables.* Before a function is compiled, `tccgen.c` scans
-  its tokens once and weights each name by use (×8 per loop level). The 8
-  heaviest locals and parameters live in r8–r15 instead of the frame;
-  names whose address is taken (`&`), names in inline asm and file-scope
-  names are left out. To save r8–r15, the prologue's `stm r6-r7,lr` is
-  widened in place to `stm r6-r(7+n),lr` (and the epilogue's `ldm` too),
-  so functions without register variables cost nothing extra. Not used in
-  variadic functions, functions with stack arguments or with inline asm.
-  A parameter used once counts as used twice: it arrives in a register,
-  and moving it to r8.. costs no more than storing it (#16).
+- *Register variables* (#16). Before a function is compiled, `tccgen.c`
+  scans its tokens once and weights each name by use (×8 per loop level).
+  The scan follows declarations: names declared only as arrays, statics,
+  structs or floating point, names whose address is taken (`&`), names in
+  inline asm operands and file-scope names are left out. Up to 32 names
+  are ranked; the locals and parameters among them get one of the 16
+  registers r8–r23 as they are declared, the heaviest r8–r15 (16-bit
+  forms, fused branches). At the end of a block its variables' registers
+  are free for the next declarations. `int`, pointers, `char`, `short`
+  and `_Bool` qualify; the small types are kept zero or sign extended in
+  their register, as a load would give them. To save the registers, the
+  prologue's `stm r6-r7,lr` is widened in place to `stm r6-r(7+n),lr`
+  (and the epilogue's `ldm` too), so functions without register
+  variables cost nothing extra; n = 14 (`stm r6-r21`) is not used, as
+  that encoding is a special case in resim and r6–r22 is saved instead.
+  Not used in variadic functions or functions with stack arguments.
+  Inline asm is allowed: its operands are in r0–r5, and r8–r23 it
+  clobbers are saved around it. A parameter used once counts as used
+  twice: it arrives in a register, and moving it to r8.. costs no more
+  than storing it.
+- *Values across calls* (#16): a value computed before a call and used
+  after it (an argument evaluated before a later call, the left side of
+  `a + f()`) moves to a free r8+ register instead of a frame slot, and
+  argument registers are filled by moves instead of spills where they
+  are already in use.
 - *Leaf functions* (#16): the same scan notes whether the body may call
   (a name, `]` or a non-cast `)` before `(`; an initializer or compound
   literal; struct/union, `long long` or floating point types, also
@@ -96,7 +111,9 @@ in `rts`.
   loop becomes one `addcmpb<cc> rd,#i,rs,top`, as GCC does.
 - *Retargeting:* a value stored into a register variable is computed
   there directly (`add r9,r9,r1`, not `add r0,r9,r1; mov r9,r0`);
-  `x++` on one is a single `add`.
+  `x++` on one is a single `add`; `*p`, `p->f` and `p[c]` with p in a
+  register read through it directly (`ld r0,(r9+8)`), and an operation's
+  result reuses a register variable operand's 16-bit form where it can.
 - *Constants and globals:* every ALU op uses its immediate forms;
   one-bit masks become `bmask`/`bset`/`bclr`; globals are read with one
   `ld rd,(pc+sym)`.
