@@ -44,6 +44,7 @@ and speed against GCC; the targets are in #13.
 | Objects | ELF `EM_VIDEOCORE3` (137) with RELA relocations and the relocation numbers of the vc4 binutils, so TCC and GCC objects link together with either linker. |
 | ABI | As GCC's VC4 port, so code from both compilers calls each other: arguments in r0–r5 and then the stack (also for variadic functions), result in r0 (r0:r1), structs returned through a hidden pointer in r0, r6–r23 saved by the callee, `sp` r25, `lr` r26. |
 | Tests | Every instruction form against the GNU assembler and disassembler; programs in a simulator (resim) against host gcc; the firmware's own code (FAT, whole bootcode) in the simulator and on the Pi; weekly csmith programs. |
+| Code placement | Loop heads are kept off 32-byte boundaries. On the Pi's VPU a loop whose first instruction straddles a 32-byte boundary runs measurably slower, so the same machine code can differ in speed by more than 10 % depending only on where the linker puts it. `.text` of vc4-tcc objects is 32-byte aligned, so an offset in the section is the address modulo 32. After branch relaxation each function with loops moves by the even shift 0–30 bytes that leaves the least loop-head weight straddling (a loop inside k others weighs 4^k); the gap before the function is nops that never run. Speed comparisons on the Pi therefore need this in both builds, or a placement check; the simulator counts instructions and does not show the effect. |
 
 ## Licence
 
@@ -99,6 +100,13 @@ About the simulator:
 - `stm r6-r7,lr` puts lr at the top in resim (the order is not
   documented). Normal functions only pair `stm` with `ldm`, so the order
   does not matter; variadic functions save r6, r7 and lr one by one.
+
+About code placement (pi-tests Tests 1204 and 1206):
+- vc4-tcc with register allocation ([#38](https://github.com/redox-rpi/tinycc/pull/38)) ran `fb` 13 % and `fl` 2 % slower than main on the Pi 3B+, with the same instruction counts in resim.
+- The hot code (`crc32`, `fb_pixel`, `pattern_rgb`, the `fb_pattern` loop) was the same instruction for instruction; only its addresses differed. `fl` and `fb` both spend most of their time in `crc32`.
+- Its inner loop began with a 4-byte instruction 2 bytes before a 32-byte boundary.
+- The same build with all code shifted by 4, 8, 12 or 16 bytes ran 3.11–3.21 s for `fb` instead of 3.51 s, and 4.11 s for `fl` instead of 4.21 s. The 12-byte shift matched main exactly.
+- GCC 6.2.1 does not align functions or loops either, so its builds are exposed in the same way.
 
 About speed: TinyCC emits code while it parses and has no optimiser. Most
 of the gap to GCC came from every variable living in the frame and three
