@@ -238,6 +238,24 @@ static int regs16(int s)
            + v12 + regs14(t);
 }
 
+/* inline asm in a function with register variables: its clobbers of
+   r8-r23 are saved around it, its operands come in r0-r5 */
+static int asm_regs(int n)
+{
+    int i, s = 0, t = 3;
+    for (i = 0; i < n; i++) {
+#ifdef __vc4__
+        __asm__ volatile("mov r8, r0\n\tmov r9, r0" ::: "r8", "r9");
+        s += i * t;
+        __asm__ volatile("add %0, %1" : "+r"(s) : "r"(i));
+#else   /* the host's reference */
+        s += i * t;
+        s += i;
+#endif
+    }
+    return s + t;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -265,4 +283,5 @@ void run_tests(void)
     printf("asr0 %d %d\n", a, b);
     a = regs14(3); b = regs16(5); c = regs14(-7); d = regs16(-1);
     printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
+    printf("asm_regs %d\n", asm_regs(10));
 }

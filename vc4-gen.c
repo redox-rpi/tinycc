@@ -1044,7 +1044,9 @@ ST_FUNC void store(int r, SValue *sv)
         if (dsz != VC4_LD) {
             /* char, short, _Bool: kept extended. A constant is stored
                extended at once */
-            if (sv == vtop - 1 && vtop->r == r && la.end == ind
+            /* (a cast to the variable's type may still be pending:
+               VT_MUSTCAST; the extension below is that cast) */
+            if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r && la.end == ind
                 && la.rd == r && la.kind == LA_MOVI && vc4_label_ind != ind
                 && !nocode_wanted) {
                 int32_t c = la.c;
@@ -1057,7 +1059,7 @@ ST_FUNC void store(int r, SValue *sv)
                 vc4_norm(rv, r, dsz);
                 la.end = -1;
             }
-            if (sv == vtop - 1 && vtop->r == r) {
+            if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r) {
                 /* the assignment's value is the variable's now */
                 vtop->r = VT_LOCAL | VT_LVAL;
                 vtop->r2 = VT_CONST;

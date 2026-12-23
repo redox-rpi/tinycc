@@ -9181,9 +9181,10 @@ static TokenString *regvar_scan_body(Sym *func)
     for (i = 0; i < nv; i++)
         if (!v[i].ok)
             v[i].out = 1;
-    /* the REGVAR_NAMES heaviest, used at least twice; none with inline asm,
-       which may use r8-r15 */
-    while (!has_asm && nb_regvar_ids < REGVAR_NAMES) {
+    /* the REGVAR_NAMES heaviest, used at least twice. Inline asm may be
+       there: its operands are in r0-r5 (names used in it are left out
+       above), and r8-r23 it clobbers are saved around it (vc4-asm.c) */
+    while (nb_regvar_ids < REGVAR_NAMES) {
         for (i = 0, j = -1; i < nv; i++)
             if (!v[i].out && v[i].w >= 2 && (j < 0 || v[i].w > v[j].w))
                 j = i;
