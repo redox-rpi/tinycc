@@ -5435,7 +5435,12 @@ ST_FUNC void indir(void)
             return;
         expect("pointer");
     }
+#ifdef TCC_TARGET_VC4
+    /* *p with p in a register: the register is the address */
+    if ((vtop->r & VT_LVAL) && !vc4_indir_regvar())
+#else
     if (vtop->r & VT_LVAL)
+#endif
         gv(RC_INT);
     vtop->type = *pointed_type(&vtop->type);
     /* Arrays and functions are never lvalues */

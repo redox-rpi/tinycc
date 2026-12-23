@@ -211,6 +211,33 @@ static int addr_cast(void)
     return x;
 }
 
+/* register variables in r8-r23 (callee-saved): live across calls, with
+   14 of them (stm/ldm r6-r21 is a special case, so r6-r22 is saved)
+   and with 16 */
+static int id(int x) { return x; }
+static int regs14(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10;
+}
+
+static int regs16(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int v11 = s + 11, v12 = s + 12;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10
+             - v11 + v12;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+           + v12 + regs14(t);
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -236,4 +263,6 @@ void run_tests(void)
     printf("data_offsets %d\n", data_offsets());
     a = asr0(-1000001); b = asr0(77);
     printf("asr0 %d %d\n", a, b);
+    a = regs14(3); b = regs16(5); c = regs14(-7); d = regs16(-1);
+    printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
 }

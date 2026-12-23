@@ -105,6 +105,9 @@ static int fn_leaf, argrv_off[VC4_LEAF_ARGS], argrv_reg[VC4_LEAF_ARGS], nb_argrv
 
 /* a pending p++ on the pointer register variable rv (vc4_inc_regvar) */
 static struct { int rv, d, on; } pinc;
+/* the last "mov r,rv; add rv,#d" of an x++ on a register variable: if the
+   old value r is dropped (as in "n++;"), the mov goes */
+static struct { int pos, add, end, r; unsigned char b[16]; } pi = { -1, -1, -1 };
 static void vc4_inc_flush_sv(SValue *extra);
 
 static void vc4_br_add(int pos, int kind, int fuse)
@@ -328,6 +331,21 @@ static int vc4_opreg(SValue *sv)
         && sv->r2 >= VT_CONST && bt != VT_LLONG && !is_float(bt))
         return r;
     return -1;
+}
+
+/* indir() of a register variable p: *p is an lvalue in p's register,
+   with no copy (p is not written before the lvalue is used: that would
+   be an unsequenced access in C) */
+ST_FUNC int vc4_indir_regvar(void)
+{
+    int r = vc4_regvar_of(vtop);
+    if (r < 0 || nocode_wanted)
+        return 0;
+    vtop->r = r;
+    vtop->r2 = VT_CONST;
+    vtop->c.i = 0;
+    vtop->sym = NULL;
+    return 1;
 }
 
 static void o16(unsigned h)
@@ -744,6 +762,20 @@ ST_FUNC void vc4_inc_flush(void)
 /* vpop: a dropped p++ (as in "p++;") still increments p */
 ST_FUNC void vc4_vpop(void)
 {
+    if (pi.end == ind && !nocode_wanted && vtop->r == pi.r
+        && vtop->r2 >= VT_CONST && vc4_label_ind != ind
+        && !memcmp(cur_text_section->data + pi.pos, pi.b, pi.end - pi.pos)) {
+        /* "n++;": only the add */
+        int n = pi.end - pi.add;
+        memmove(cur_text_section->data + pi.pos,
+                cur_text_section->data + pi.add, n);
+        ind = pi.pos + n;
+        if (li.end == pi.end)
+            li.pos = pi.pos, li.end = ind;
+        la.end = lm.end = pi.end = -1;
+        vtop->r = VT_CONST;
+        return;
+    }
     if (pinc.on && !nocode_wanted
         && ((vtop->r & VT_VALMASK) == pinc.rv || vtop->r2 == pinc.rv)) {
         vtop->r = vtop->r2 = VT_CONST;
@@ -852,6 +884,21 @@ ST_FUNC void load(int r, SValue *sv)
             vc4_mov_imm(r, fc);
         } else if (v < VT_CONST) {
             base = v;
+            /* "add rB,ra,#c; ld rd,(rB)" -> "ld rd,(ra+c)" when rB is
+               used nowhere else (p->field, p[3]) */
+            if (sv == vtop && la.end == ind && la.rd == v && la.op == VC4_ADD
+                && (la.kind == LA_ALUI || la.kind == LA_ADD48)
+                && vc4_label_ind != ind && !nocode_wanted) {
+                SValue *p;
+                for (p = vc4_vstack(); p < vtop; p++)
+                    if ((p->r & VT_VALMASK) == v || p->r2 == v)
+                        break;
+                if (p == vtop) {
+                    ind = la.pos;
+                    la.end = lm.end = -1;
+                    base = la.a, off = la.c;
+                }
+            }
             /* "add rB,ra,rb; ldb rd,(rB)" -> "ldb rd,(ra+rb)" when rB
                is used nowhere else */
             if ((sz == VC4_LDB || sz == VC4_LDSB) && sv == vtop
@@ -1251,6 +1298,7 @@ ST_FUNC int vc4_inc_regvar(int post, int d)
     }
     if (post) {
         r = get_reg(RC_INT);
+        pi.pos = ind;
         vc4_mov_reg(r, rv);
     }
     li.pos = ind;
@@ -1261,6 +1309,11 @@ ST_FUNC int vc4_inc_regvar(int post, int d)
     if (post) {
         vtop->r = r;
         vtop->r2 = VT_CONST;
+        pi.add = li.pos, pi.end = ind, pi.r = r;
+        if (pi.end - pi.pos <= (int)sizeof pi.b)
+            memcpy(pi.b, cur_text_section->data + pi.pos, pi.end - pi.pos);
+        else
+            pi.end = -1;
     }
     return 1;
 }
@@ -1547,11 +1600,15 @@ ST_FUNC void gfunc_epilog(void)
         vc4_add_imm(VC4_SP, VC4_SP, 36);
         vc4_rts();
     } else {
-        /* r8.. hold the register variables: save them with r6, r7 */
-        vc4_pop_r6_r7_pc_n(nb_regvar);
+        /* r8.. hold the register variables: save them with r6, r7. A
+           count field of 15 (r6-r21) is a special case in resim's
+           stm/ldm with lr (it saves no register; GCC never emits it):
+           save r22 as well */
+        int n = nb_regvar == 14 ? 15 : nb_regvar;
+        vc4_pop_r6_r7_pc_n(n);
         saved_ind = ind;
         ind = regpush_ind;
-        vc4_push_r6_r7_lr_n(nb_regvar);
+        vc4_push_r6_r7_lr_n(n);
         ind = saved_ind;
     }
     saved_ind = ind;

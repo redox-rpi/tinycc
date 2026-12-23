@@ -1769,6 +1769,7 @@ ST_FUNC int vc4_loop_branch(int c);
 ST_FUNC SValue *vc4_vstack(void);
 ST_FUNC void vc4_inc_flush(void);
 ST_FUNC void vc4_vpop(void);
+ST_FUNC int vc4_indir_regvar(void);
 ST_FUNC void vc4_note_asm(void);
 ST_FUNC void vc4_note_label_addr(void);
 #endif
