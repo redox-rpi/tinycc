@@ -94,6 +94,7 @@ enum { BR_B32 = 1, BR_B16, BR_CREG, BR_CIMM, BR_DEL };
 typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st; } VC4Br;
 static VC4Br *brs;
 static int nb_brs, max_brs, fn_start, fn_reloc, fn_asm;
+static Sym *fn_sym;   /* the function being compiled (vc4_align_loops) */
 static int fp_used;   /* r7 (the frame) read since the prologue */
 static int func_regsave;   /* variadic: r0-r5, r6, r7, lr saved one by one */
 static int r6_used;   /* r6 (scratch, callee-saved) written */
@@ -1275,6 +1276,11 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     for (i = 0; i < 6; i++)   /* after an error in the last function */
         reg_classes[i] |= RC_INT;
     fn_start = ind;
+    fn_sym = func_sym;
+    /* 32-byte aligned text: an offset in the section is an address
+       modulo 32 (vc4_align_loops) */
+    if (cur_text_section->sh_addralign < 32)
+        cur_text_section->sh_addralign = 32;
     nb_brs = 0;
     fn_asm = 0;
     pinc.on = 0;
@@ -1451,10 +1457,61 @@ static int vc4_relax_map(int x, int *sav)
     return x - sav[lo];
 }
 
+/* Loop heads off 32-byte boundaries. On the Pi's VPU a loop whose first
+   instruction straddles a 32-byte boundary runs measurably slower (pi-tests
+   1204, 1206: the same crc32 loop 13 % slower in `fb` when its 4-byte head
+   sat at offset 30). The function [start, end) is the last code in the
+   section; head[i] are its loop heads (targets of backward branches),
+   weight[i] their weight. It moves by the even shift 0..30 that leaves the
+   least weight straddling; the gap before it is filled with nops and never
+   runs. Its relocations and symbol move with it. */
+static int vc4_insn_len(unsigned h)
+{
+    return h < 0x8000 ? 2 : h < 0xe000 ? 4 : h < 0xf000 ? 6 : 10;
+}
+
+static void vc4_align_loops(int *head, int *weight, int n, int start, int end)
+{
+    unsigned char *d;
+    int s, i, best = 0, bestw = -1, w;
+    ElfW_Rel *rel;
+
+    for (s = 0; s < 32; s += 2) {
+        for (i = w = 0; i < n; i++) {
+            int len = vc4_insn_len(read16le(cur_text_section->data + head[i]));
+            if (((head[i] + s) & 31) + len > 32)
+                w += weight[i];
+        }
+        if (bestw < 0 || w < bestw)
+            best = s, bestw = w;
+        if (w == 0)
+            break;
+    }
+    if (best == 0)
+        return;
+    if (end + best > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, end + best);
+    d = cur_text_section->data;
+    memmove(d + start + best, d + start, end - start);
+    for (i = 0; i < best; i += 2)
+        write16le(d + start + i, 0x0001);   /* nop */
+    if (cur_text_section->reloc) {
+        Section *sr = cur_text_section->reloc;
+        for (rel = (ElfW_Rel *)(sr->data + fn_reloc);
+             rel < (ElfW_Rel *)(sr->data + sr->data_offset); rel++)
+            if (rel->r_offset >= (unsigned)start && rel->r_offset < (unsigned)end)
+                rel->r_offset += best;
+    }
+    elfsym(fn_sym)->st_value += best;
+    func_ind += best;
+    ind = end + best;
+}
+
 static void vc4_relax(void)
 {
     unsigned char *d = cur_text_section->data, *old;
-    int i, j, n, changed, end = ind, *sav;
+    int i, j, n, changed, end = ind, *sav, done = 0, nh = 0;
+    int *head = NULL, *weight = NULL;
     ElfW(Sym) *sym;
     ElfW_Rel *rel;
 
@@ -1646,10 +1703,30 @@ static void vc4_relax(void)
             if (rel->r_offset >= (unsigned)fn_start && rel->r_offset < (unsigned)end)
                 rel->r_offset = vc4_relax_map(rel->r_offset, sav);
     }
+    done = 1;
 fail:
+    /* loop heads, at their new addresses if the code was rewritten; a
+       loop inside k others weighs 4^k */
+    head = tcc_malloc(2 * nb_brs * sizeof *head + 1);
+    weight = head + nb_brs;
+    for (i = 0; i < nb_brs; i++) {
+        VC4Br *b = &brs[i];
+        int k = 0;
+        if (b->kind == BR_DEL || b->st == 3 || b->tgt > b->pos)
+            continue;
+        for (j = 0; j < nb_brs; j++)
+            if (j != i && brs[j].kind != BR_DEL && brs[j].tgt <= b->tgt
+                && brs[j].pos > b->pos && brs[j].tgt <= brs[j].pos)
+                k++;
+        head[nh] = done ? vc4_relax_map(b->tgt, sav) : b->tgt;
+        weight[nh++] = 1 << (2 * (k < 8 ? k : 8));
+    }
     tcc_free(sav);
 reset:
     nb_brs = 0;
+    if (nh)
+        vc4_align_loops(head, weight, nh, fn_start, ind);
+    tcc_free(head);
     if (ind != end) {
         lc.end = li.end = la.end = st_end = -1;
         vc4_label_ind = ind;
