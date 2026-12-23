@@ -14,10 +14,10 @@
  */
 #ifdef TARGET_DEFS_ONLY
 
-/* r0-r5 are allocated; r6-r15 have no class: r8-r15 can stand on the
+/* r0-r5 are allocated; r6-r23 have no class: r8-r23 can stand on the
    value stack as the old value of a pointer register variable after p++
    (see vc4_inc_regvar) */
-#define NB_REGS 16
+#define NB_REGS 24
 
 #define RC_INT     (1 << 0)
 #define RC_FLOAT   (1 << 1)        /* no float registers (yet) */
@@ -65,7 +65,8 @@ ST_DATA int reg_classes[NB_REGS] = {
     RC_INT | RC_R(4),
     RC_INT | RC_R(5),
     0, /* r6: scratch */
-    0, 0, 0, 0, 0, 0, 0, 0, 0 /* r7 (frame), r8-r15 (register variables) */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, /* r7 (frame), r8-r15 (register variables) */
+    0, 0, 0, 0, 0, 0, 0, 0     /* r16-r23 (register variables, 32-bit forms only) */
 };
 
 #define FP 7
@@ -90,6 +91,7 @@ typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st; } VC4Br;
 static VC4Br *brs;
 static int nb_brs, max_brs, fn_start, fn_reloc, fn_asm;
 static int fp_used;   /* r7 (the frame) read since the prologue */
+static int func_regsave;   /* variadic: r0-r5, r6, r7, lr saved one by one */
 static int r6_used;   /* r6 (scratch, callee-saved) written */
 
 /* Leaf functions (no call, see regvar_leaf): the first VC4_LEAF_ARGS
@@ -121,10 +123,51 @@ static void vc4_br_add(int pos, int kind, int fuse)
 }
 
 /* Register variables: locals and parameters whose names tccgen.c's scan
-   picked (regvar_ids) live in r8-r15 (callee-saved, saved with r6 and r7) instead of their
-   frame slot; regvar_off[i] is the slot (offset) held in r8 + i. Only
-   4-byte scalars, and none in variadic functions or functions with stack arguments. */
+   picked (regvar_ids) live in r8-r23 (callee-saved, saved with r6 and r7)
+   instead of their frame slot; regvar_off[i] is the slot (offset) held in
+   r8 + i, or REGVAR_FREE. A local's register is free again when its scope
+   ends (frame slots are never reused, so a slot names one variable);
+   nb_regvar is one more than the highest register used, for the push.
+   Only 4-byte scalars, and none in variadic functions or functions with
+   stack arguments. */
+#define REGVAR_FREE 1   /* no frame slot is at a positive offset */
+#define REGVAR_TEMP 3   /* a value kept across a call (vc4_save_regs) */
 static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind, regvar_off_func;
+
+/* a free register variable index, or -1. r8-r15 have the 16-bit forms
+   and the fused compare-and-branch, so they go to the names the scan
+   weighted highest (regvar_ids[] is sorted, the first REGVAR_LOW are
+   "hot"); the others take r16-r23 first. */
+#ifndef REGVAR_LOW
+#define REGVAR_LOW 8
+#endif
+static int vc4_held(int r);
+
+static int vc4_regvar_free_from(int i)
+{
+    for (; i < REGVAR_MAX; i++)
+        if (i >= nb_regvar || regvar_off[i] == REGVAR_FREE
+            || (regvar_off[i] == REGVAR_TEMP && !vc4_held(8 + i)))
+            return i;
+    return -1;
+}
+
+static int vc4_regvar_rank(int v)
+{
+    int i;
+    v &= ~SYM_FIELD;
+    for (i = 0; i < nb_regvar_ids && regvar_ids[i] != v; i++)
+        ;
+    return i;
+}
+
+static int vc4_regvar_free(int v)
+{
+    int i = -1;
+    if (vc4_regvar_rank(v) >= REGVAR_LOW)
+        i = vc4_regvar_free_from(REGVAR_LOW);
+    return i >= 0 ? i : vc4_regvar_free_from(0);
+}
 
 static int vc4_regvar_name(int v, CType *type)
 {
@@ -143,7 +186,18 @@ static int vc4_regvar_name(int v, CType *type)
 
 static int vc4_regvar_wanted(int v, CType *type)
 {
-    return nb_regvar < REGVAR_MAX && vc4_regvar_name(v, type);
+    return vc4_regvar_free(v) >= 0 && vc4_regvar_name(v, type);
+}
+
+/* take a free register variable for slot fc of name v; returns its
+   register */
+static int vc4_regvar_take(int v, int fc)
+{
+    int i = vc4_regvar_free(v);
+    while (nb_regvar <= i)
+        regvar_off[nb_regvar++] = REGVAR_FREE;
+    regvar_off[i] = fc;
+    return 8 + i;
 }
 
 /* a free one of r0-r3 for a local of a leaf function, or -1: not held by
@@ -167,6 +221,16 @@ static int vc4_leaf_reg(void)
             return r;
     }
     return -1;
+}
+
+/* register r is held by an entry of the value stack */
+static int vc4_held(int r)
+{
+    SValue *p;
+    for (p = vc4_vstack(); p <= vtop; p++)
+        if ((p->r & VT_VALMASK) == r || p->r2 == r)
+            return 1;
+    return 0;
 }
 
 /* an allocatable register other than busy that nothing on the value stack
@@ -198,7 +262,32 @@ ST_FUNC void vc4_local_var(Sym *sym)
         argrv_reg[nb_argrv++] = r;
         reg_classes[r] &= ~RC_INT;
     } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-        regvar_off[nb_regvar++] = sym->c;
+        vc4_regvar_take(sym->v, sym->c);
+    }
+}
+
+/* the end of a scope: the registers of its locals (syms from top down to
+   bottom) are free, unless the value stack still refers to the variable
+   (the result of a statement expression) */
+ST_FUNC void vc4_scope_end(Sym *top, Sym *bottom)
+{
+    Sym *s;
+    SValue *p;
+    int i;
+
+    vc4_inc_flush_sv(NULL);   /* a pending p++ writes the register */
+    for (s = top; s && s != bottom; s = s->prev) {
+        if ((s->r & VT_VALMASK) != VT_LOCAL || s->c >= 0)
+            continue;
+        for (i = 0; i < nb_regvar && regvar_off[i] != s->c; i++)
+            ;
+        if (i == nb_regvar)
+            continue;
+        for (p = vc4_vstack(); p <= vtop; p++)
+            if ((p->r & VT_VALMASK) == VT_LOCAL && p->c.i == s->c)
+                break;
+        if (p > vtop)
+            regvar_off[i] = REGVAR_FREE;
     }
 }
 
@@ -227,6 +316,20 @@ static int vc4_regvar_of(SValue *sv)
     return r;
 }
 
+/* an operand that is a register used as it is: a register variable, or
+   a value in r8-r23 (kept across a call, or a pointer's old value) */
+static int vc4_opreg(SValue *sv)
+{
+    int r = vc4_regvar_of(sv), bt = sv->type.t & VT_BTYPE;
+    if (r >= 0)
+        return r;
+    r = sv->r & VT_VALMASK;
+    if (!(sv->r & (VT_LVAL | VT_SYM)) && r >= 8 && r < 8 + REGVAR_MAX
+        && sv->r2 >= VT_CONST && bt != VT_LLONG && !is_float(bt))
+        return r;
+    return -1;
+}
+
 static void o16(unsigned h)
 {
     int ind1 = ind + 2;
@@ -248,14 +351,38 @@ ST_FUNC void o(unsigned int c)
 
 /* ---- small helpers that pick the shortest form ---- */
 
-static void vc4_mov_reg(int rd, int rs)
+/* the last "mov rd,rs" emitted: a "mov rs,rd" right after it (no label
+   between, its bytes still there) is dropped */
+static struct { int pos, end, rd, rs; unsigned char b[4]; } lm = { -1, -1 };
+
+/* "mov rd,rs" as written (the assembler): always emitted */
+static void vc4_mov_reg_asm(int rd, int rs)
 {
-    if (rd == rs)
-        return;
     if (VC4_FAST(rd) && VC4_FAST(rs))
         vc4_alu16(VC4_MOV, rd, rs);
     else
         vc4_alu32(VC4_MOV, VC4_AL, rd, 0, rs);
+}
+
+static void vc4_mov_reg(int rd, int rs)
+{
+    if (rd == rs)
+        return;
+    if (lm.end == ind && lm.rd == rs && lm.rs == rd && vc4_label_ind != ind
+        && !nocode_wanted
+        && !memcmp(cur_text_section->data + lm.pos, lm.b, lm.end - lm.pos))
+        return;
+    lm.pos = ind;
+    if (VC4_FAST(rd) && VC4_FAST(rs))
+        vc4_alu16(VC4_MOV, rd, rs);
+    else
+        vc4_alu32(VC4_MOV, VC4_AL, rd, 0, rs);
+    if (nocode_wanted) {
+        lm.end = -1;
+        return;
+    }
+    lm.end = ind, lm.rd = rd, lm.rs = rs;
+    memcpy(lm.b, cur_text_section->data + lm.pos, ind - lm.pos);
 }
 
 static void vc4_mov_imm(int rd, int32_t v)
@@ -887,6 +1014,74 @@ static void gcall_or_jmp(int is_call)
     }
 }
 
+/* argument i goes into ri: another value there (an argument not yet
+   placed, or a value below the call) moves to a free register instead
+   of the frame, to its own argument register if that is free */
+static int vc4_keep_reg(SValue *p, SValue *end);
+
+static void vc4_free_arg_reg(int i, int nb_args)
+{
+    SValue *p;
+    int t;
+    for (p = vc4_vstack(); p < vtop; p++) {
+        if ((p->r & VT_VALMASK) != i && p->r2 != i)
+            continue;
+        /* a value below the call: straight to where it survives the call */
+        if (p <= vtop - nb_args && vc4_keep_reg(p, vtop - 1))
+            return;
+        t = vc4_free_tmp(i);
+        if (t < 0 || (vtop->r & VT_VALMASK) == t || vtop->r2 == t)
+            return;   /* tccgen.c's get_reg() spills it */
+        vc4_mov_reg(t, i);
+        for (; p < vtop; p++) {
+            if ((p->r & VT_VALMASK) == i)
+                p->r = (p->r & ~VT_VALMASK) | t;
+            if (p->r2 == i)
+                p->r2 = t;
+        }
+        return;
+    }
+}
+
+/* before a call: values below the call's entries that sit in r0-r5 move
+   to a free one of r8-r23 (callee-saved, the push is widened as for
+   register variables) instead of the frame; values in r8-r23 survive
+   the call as they are. The register is free again once nothing on the
+   value stack holds it. Not in functions whose saved registers have a
+   fixed layout (variadic, stack arguments) or with inline asm. */
+/* move p's register (one of r0-r5) to a free one of r8-r23, for p and
+   every entry up to end that holds it; 0 if not possible */
+static int vc4_keep_reg(SValue *p, SValue *end)
+{
+    SValue *q;
+    int r = p->r & VT_VALMASK, i;
+    if (r >= VT_CONST || r > 5 || p->r2 < VT_CONST || nocode_wanted
+        || func_regsave || regvar_off_func || regvar_asm
+        || (i = vc4_regvar_free_from(0)) < 0)
+        return 0;
+    while (nb_regvar <= i)
+        regvar_off[nb_regvar++] = REGVAR_FREE;
+    regvar_off[i] = REGVAR_TEMP;
+    vc4_mov_reg(8 + i, r);
+    for (q = p; q <= end; q++)
+        if ((q->r & VT_VALMASK) == r)
+            q->r = (q->r & ~VT_VALMASK) | (8 + i);
+    return 1;
+}
+
+static void vc4_save_regs(int n)
+{
+    SValue *p;
+    int r;
+    for (p = vc4_vstack(); p <= vtop - n; p++) {
+        r = p->r & VT_VALMASK;
+        if (r >= 8 && r < 8 + REGVAR_MAX && p->r2 >= VT_CONST)
+            continue;
+        if (!vc4_keep_reg(p, vtop - n))
+            save_reg_upstack(p->r, n);
+    }
+}
+
 ST_FUNC void gfunc_call(int nb_args)
 {
     int i, nreg = nb_args < 6 ? nb_args : 6;
@@ -912,6 +1107,7 @@ ST_FUNC void gfunc_call(int nb_args)
     }
     for (i = 0; i < nreg; i++) {
         vrotb(nb_args - i);
+        vc4_free_arg_reg(i, nb_args);
         gv(RC_R(i));
         vrott(nb_args - i);
     }
@@ -920,7 +1116,7 @@ ST_FUNC void gfunc_call(int nb_args)
             tcc_error("VC4: internal: argument %d not in r%d", i, i);
 
     vrotb(nb_args + 1);
-    save_regs(nb_args + 1);
+    vc4_save_regs(nb_args + 1);
     gcall_or_jmp(1);
     vtop -= nb_args + 1;
     if (stack)
@@ -943,8 +1139,6 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int 
        r7 + 0, 4, 8      saved r6, r7, lr
        r7 + 12 .. 32     r0 .. r5
        r7 + 36 ...       stack arguments                                  */
-static int func_regsave;
-
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
     CType *func_type = &func_sym->type;
@@ -1021,8 +1215,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
                 reg_classes[n] &= ~RC_INT;
                 n++;
             } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-                regvar_off[nb_regvar] = loc;
-                vc4_mov_reg(8 + nb_regvar++, n++);
+                vc4_mov_reg(vc4_regvar_take(sym->v, loc), n++);
             } else {
                 vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
             }
@@ -1430,7 +1623,7 @@ ST_FUNC void gen_opi(int op)
     if (vop == VC4_SUB && !vc4_const_op()
         && (vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
         && vtop[-1].c.i == 0) {
-        int rs = vc4_regvar_of(vtop), pos, tmp = rs < 0;
+        int rs = vc4_opreg(vtop), pos, tmp = rs < 0;
         if (rs < 0)
             rs = gv(RC_INT);
         r = tmp ? rs : get_reg(RC_INT);
@@ -1442,7 +1635,10 @@ ST_FUNC void gen_opi(int op)
             vc4_alu32i(VC4_SIGNEXT, VC4_AL, r, a, 0);
             la_set(pos, r, LA_ALUI, VC4_SIGNEXT, a, 0, 0);
         } else {
-            vc4_alu16(VC4_NEG, r, rs);
+            if (VC4_FAST(rs))
+                vc4_alu16(VC4_NEG, r, rs);
+            else
+                vc4_alu32(VC4_NEG, VC4_AL, r, 0, rs);
             la.end = -1;
         }
         vtop--;
@@ -1452,7 +1648,7 @@ ST_FUNC void gen_opi(int op)
     }
 
     if (vc4_const_op()) {
-        int lr = vc4_regvar_of(vtop - 1);
+        int lr = vc4_opreg(vtop - 1);
         c = vtop->c.i;
         if (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)
             c &= 31;
@@ -1570,7 +1766,7 @@ ST_FUNC void gen_opi(int op)
         goto done;
     }
     {
-        int lr = vc4_regvar_of(vtop - 1), rr = vc4_regvar_of(vtop);
+        int lr = vc4_opreg(vtop - 1), rr = vc4_opreg(vtop);
         if (lr >= 0 || rr >= 0) {
             fr = rr >= 0 ? rr : gv(RC_INT);
             if (lr >= 0) {
@@ -1580,11 +1776,24 @@ ST_FUNC void gen_opi(int op)
                     lc_set(pos, lr, fr);
                     goto done;
                 }
-                int pos;
-                r = get_reg(RC_INT);
+                int pos, n = 0;
+                SValue *p;
+                /* the right operand's register is free after the op:
+                   the result goes there ("or r0,r9" for r0 = r9 | r0) */
+                for (p = vc4_vstack(); p < vtop; p++)
+                    n += (p->r & VT_VALMASK) == fr || p->r2 == fr;
+                r = rr < 0 && !n && fr < 6 && (reg_classes[fr] & RC_INT)
+                    ? fr : get_reg(RC_INT);
                 pos = ind;
-                vc4_alu32(vop, VC4_AL, r, lr, fr);
-                la_set(pos, r, LA_ALU, vop, lr, fr, 0);
+                if (r == fr && VC4_FAST(r) && VC4_FAST(lr)
+                    && (vop == VC4_ADD || vop == VC4_AND || vop == VC4_OR
+                        || vop == VC4_EOR || vop == VC4_MUL)) {
+                    vc4_alu16(vop, r, lr);
+                    la_set(pos, r, LA_ALU, vop, r, lr, 0);
+                } else {
+                    vc4_alu32(vop, VC4_AL, r, lr, fr);
+                    la_set(pos, r, LA_ALU, vop, lr, fr, 0);
+                }
                 vtop[-1].r = r;
                 vtop[-1].r2 = VT_CONST;
             } else {

@@ -7224,6 +7224,10 @@ static void prev_scope(struct scope *o, int is_expr)
        do that.  We do have to remove such symbols from the lookup
        tables, though.  sym_pop will do that.  */
 
+#ifdef TCC_TARGET_VC4
+    /* the scope's register variables: their registers are free again */
+    vc4_scope_end(local_stack, o->lstk);
+#endif
     /* pop locally defined symbols */
     sym_pop(&local_stack, o->lstk, is_expr);
     cur_scope = o->prev;
@@ -8938,9 +8942,10 @@ static void sym_push_params(Sym *ref)
    address may be taken). The best ones go to regvar_ids[]; vc4-gen.c puts
    the 4-byte scalar locals and parameters of those names in r8-r15. The
    body is then compiled from the saved tokens. */
-ST_DATA int regvar_ids[REGVAR_MAX];
+ST_DATA int regvar_ids[REGVAR_NAMES];
 ST_DATA int nb_regvar_ids;
 ST_DATA int regvar_leaf;
+ST_DATA int regvar_asm;
 
 /* a type whose use may need a helper call (memmove for a struct copy,
    long long and floating point helpers) */
@@ -8953,13 +8958,54 @@ static int regvar_type_calls(CType *type)
         || is_float(bt);
 }
 
+/* a token that starts or continues the specifiers of a declaration;
+   *bad: the declared type cannot be in a register (unless a pointer) */
+static int regvar_spec(int t, int prev, int *bad)
+{
+    Sym *s;
+    switch (t) {
+    case TOK_CHAR: case TOK_SHORT: case TOK_BOOL: case TOK_FLOAT:
+    case TOK_DOUBLE: case TOK_STRUCT: case TOK_UNION:
+    case TOK_STATIC: case TOK_EXTERN: case TOK_TYPEDEF:
+    case TOK_VOLATILE1: case TOK_VOLATILE2: case TOK_VOLATILE3:
+        *bad = 1;
+        return 1;
+    case TOK_LONG:
+        if (prev == TOK_LONG)
+            *bad = 1;
+        return 1;
+    case TOK_INT: case TOK_UNSIGNED: case TOK_SIGNED1: case TOK_SIGNED2:
+    case TOK_SIGNED3: case TOK_CONST1: case TOK_CONST2: case TOK_CONST3:
+    case TOK_REGISTER: case TOK_AUTO: case TOK_ENUM: case TOK_VOID:
+        return 1;
+    }
+    if (t >= TOK_UIDENT && (s = sym_find(t)) && (s->type.t & VT_TYPEDEF)) {
+        int bt = s->type.t & VT_BTYPE;
+        if ((s->type.t & (VT_ARRAY | VT_VOLATILE))
+            || (bt != VT_INT && bt != VT_PTR))
+            *bad = 1;
+        return 2;
+    }
+    return 0;
+}
+
 static TokenString *regvar_scan_body(Sym *func)
 {
     TokenString *body = tok_str_alloc();
-    struct { int id, w, out; } *v = NULL;
+    struct { int id, w, out, ok, bad; } *v = NULL;
     int nv = 0, i, j, level = 0, plevel = 0, prev = 0, amp = 0, asm_level = -1;
     int depth = 0, loop_level[16], nloop = 0, hdr = -1, want_body = 0, has_asm = 0;
     int stmt_level[16], nstmt = 0;
+    /* declarations: names declared only as arrays, statics or types that
+       cannot be in a register (char, short, _Bool, struct, ...: not as
+       pointers to them) are left out, so that they do not take the places
+       of names that can be (vc4-gen.c gives the first picked names the
+       registers with 16-bit forms). dst: 1 in a declaration; dbad: its
+       base type cannot; dptr: '*' in this declarator; dexp: the
+       declarator's name is next; dtag: the next name is a struct tag;
+       dname: the name just declared, an array if '[' follows */
+    int dst = 0, dpl = 0, dlv = 0, dbad = 0, dptr = 0, dexp = 0, dtag = 0;
+    int dname = -1, dname_bad = 0, pprev = 0, sp;
     /* ctl[l]: the '(' at paren level l follows if/while/for/switch, so a
        '{' after its ')' is a statement, not a compound literal */
     unsigned char ctl[32], cast[32];
@@ -8977,6 +9023,13 @@ static TokenString *regvar_scan_body(Sym *func)
         if (t == TOK_EOF)
             tcc_error("unexpected end of file");
         tok_str_add_tok(body);
+        if (dname >= 0) {
+            if (t == '[' || dname_bad)
+                v[dname].bad++;
+            else
+                v[dname].ok++;
+            dname = -1;
+        }
         if (want_body && t != '{' && t != ';' && nstmt < 16) {
             /* a loop body without braces ends at the next ';' at this
                level */
@@ -9052,7 +9105,8 @@ static TokenString *regvar_scan_body(Sym *func)
                 ;
             if (i == nv) {
                 v = tcc_realloc(v, (nv + 1) * sizeof *v);
-                v[nv].id = t, v[nv].w = 0, v[nv].out = 0, nv++;
+                v[nv].id = t, v[nv].w = 0, v[nv].out = 0;
+                v[nv].ok = v[nv].bad = 0, nv++;
             }
             v[i].w += depth > 2 ? 64 : 1 << (3 * depth);
             if (amp || asm_level >= 0)
@@ -9061,23 +9115,68 @@ static TokenString *regvar_scan_body(Sym *func)
         } else if (t != '(') {
             amp = 0;
         }
+        /* declarations */
+        if (!dst && (prev == '{' || prev == ';' || prev == '}' || prev == ':'
+                     || (prev == '(' && pprev == TOK_FOR))) {
+            dbad = 0;
+            if (regvar_spec(t, prev, &dbad))
+                dst = 1, dpl = plevel, dlv = level, dptr = dtag = 0, dexp = 1;
+        } else if (dst) {
+            if (dtag) {
+                dtag = 0;   /* struct/union/enum tag */
+            } else if (level == dlv && plevel <= dpl
+                       && (t == ';' || (t == ')' && plevel < dpl))) {
+                dst = 0;
+            } else if (level == dlv && plevel == dpl && t == ',') {
+                dexp = 1, dptr = 0;
+            } else if (dexp && level == dlv) {
+                if (t == TOK_STRUCT || t == TOK_UNION || t == TOK_ENUM)
+                    dtag = 1;
+                if (t == '*')
+                    dptr = 1;
+                else if ((sp = regvar_spec(t, prev, &dbad)) == 2 && !dptr)
+                    ;   /* a typedef name in the specifiers */
+                else if (!sp && t >= TOK_UIDENT
+                         && !((s = sym_find(t)) && !s->sym_scope)) {
+                    for (i = 0; i < nv && v[i].id != t; i++)
+                        ;
+                    dname = i < nv ? i : -1;
+                    dname_bad = dbad && !dptr;
+                    dexp = 0;
+                }
+            }
+        }
+        pprev = prev;
         prev = t;
         next();
         if (level == 0)
             break;
     }
     tok_str_add(body, TOK_EOF);
+    regvar_asm = has_asm;
     if (has_asm)
         regvar_leaf = 0;
     /* parameters used once count as twice: they arrive in a register,
        and moving them to r8.. costs no more than storing them */
     for (s = func->type.ref->next; s; s = s->next)
         for (i = 0; i < nv; i++)
-            if (v[i].id == (s->v & ~SYM_FIELD) && v[i].w == 1)
-                v[i].w = 2;
-    /* the REGVAR_MAX heaviest, used at least twice; none with inline asm,
+            if (v[i].id == (s->v & ~SYM_FIELD)) {
+                int bt = s->type.t & VT_BTYPE;
+                if (v[i].w == 1)
+                    v[i].w = 2;
+                if ((s->type.t & VT_VOLATILE) || (bt != VT_INT && bt != VT_PTR))
+                    v[i].bad++;
+                else
+                    v[i].ok++;
+            }
+    /* only names declared (or parameters) as something a register can
+       hold: not members, labels or names declared as arrays, chars, ... */
+    for (i = 0; i < nv; i++)
+        if (!v[i].ok)
+            v[i].out = 1;
+    /* the REGVAR_NAMES heaviest, used at least twice; none with inline asm,
        which may use r8-r15 */
-    while (!has_asm && nb_regvar_ids < REGVAR_MAX) {
+    while (!has_asm && nb_regvar_ids < REGVAR_NAMES) {
         for (i = 0, j = -1; i < nv; i++)
             if (!v[i].out && v[i].w >= 2 && (j < 0 || v[i].w > v[j].w))
                 j = i;
