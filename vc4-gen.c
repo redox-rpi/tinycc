@@ -95,6 +95,21 @@ typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st; } VC4Br;
 static VC4Br *brs;
 static int nb_brs, max_brs, fn_start, fn_reloc, fn_asm;
 static Sym *fn_sym;   /* the function being compiled (vc4_align_loops) */
+/* code positions of accesses to fixed addresses (hardware registers) in
+   the current function: a loop with one waits for the hardware, and its
+   placement does not matter (vc4_align_loops) */
+static int *hwp, nb_hwp, max_hwp;
+
+static void vc4_hw_mark(void)
+{
+    if (nocode_wanted)
+        return;
+    if (nb_hwp == max_hwp) {
+        max_hwp = max_hwp ? 2 * max_hwp : 32;
+        hwp = tcc_realloc(hwp, max_hwp * sizeof *hwp);
+    }
+    hwp[nb_hwp++] = ind;
+}
 static int fp_used;   /* r7 (the frame) read since the prologue */
 static int func_regsave;   /* variadic: r0-r5, r6, r7, lr saved one by one */
 static int r6_used;   /* r6 (scratch, callee-saved) written */
@@ -860,6 +875,9 @@ ST_FUNC void load(int r, SValue *sv)
 {
     int fr = sv->r, v = fr & VT_VALMASK, fc = sv->c.i;
 
+    if ((fr & VT_LVAL) && v == VT_CONST && !(fr & VT_SYM))
+        vc4_hw_mark();
+
     if (pinc.on && !nocode_wanted) {
         if (v == pinc.rv && (fr & VT_LVAL) && vc4_on_vstack(sv)
             && !vc4_inc_refs(sv)) {
@@ -1018,6 +1036,8 @@ ST_FUNC void store(int r, SValue *sv)
     if ((sv->type.t & VT_BTYPE) == VT_STRUCT)
         tcc_error("VC4: struct store");
     sz = vc4_accsz(&sv->type, 1);
+    if ((sv->r & VT_LVAL) && fr == VT_CONST && !(sv->r & VT_SYM))
+        vc4_hw_mark();
     if (pinc.on && !nocode_wanted) {
         if (fr == pinc.rv && (sv->r & VT_LVAL) && r != pinc.rv
             && vc4_sz_bytes(sz) == pinc.d && vc4_on_vstack(sv)
@@ -1277,10 +1297,7 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         reg_classes[i] |= RC_INT;
     fn_start = ind;
     fn_sym = func_sym;
-    /* 32-byte aligned text: an offset in the section is an address
-       modulo 32 (vc4_align_loops) */
-    if (cur_text_section->sh_addralign < 32)
-        cur_text_section->sh_addralign = 32;
+    nb_hwp = 0;
     nb_brs = 0;
     fn_asm = 0;
     pinc.on = 0;
@@ -1479,18 +1496,52 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
     int s, i, best = 0, bestw = -1, w, a, len;
     ElfW_Rel *rel;
 
+    /* tight: innermost (negative weight, see vc4_relax), at most 32
+       bytes, no call (bl: 1001 cccc 1...) */
+    for (i = 0; i < n; i++) {
+        if (weight[i] > 0 || tail[i] - head[i] > 32) {
+            if (weight[i] < 0)
+                weight[i] = -weight[i];
+            continue;
+        }
+        for (a = head[i]; a < tail[i]; a += len) {
+            unsigned h = read16le(cur_text_section->data + a);
+            len = vc4_insn_len(h);
+            if ((h & 0xf080) == 0x9080)
+                break;
+        }
+        if (a < tail[i])
+            weight[i] = -weight[i];
+    }
+    for (i = 0; i < n && weight[i] > 0; i++)
+        ;
+    if (i == n)
+        return;   /* no tight loop */
+    /* 32-byte aligned text from now on: an offset in the section is an
+       address modulo 32. Raised only here, so objects without tight loops
+       keep their alignment; the offsets of earlier functions stay valid,
+       as the section's start becomes a multiple of 32 */
+    if (cur_text_section->sh_addralign < 32)
+        cur_text_section->sh_addralign = 32;
+
     for (s = 0; s < 32; s += 2) {
         for (i = w = 0; i < n; i++) {
             /* a jump back fetches the head's 32-byte block: the head in
                its second half is slower (pi-tests 1208: fl 4.11 s with
                crc32's head at offset 2..14, 4.16-4.21 s at 26..30) */
+            /* only tight loops: in a longer one the fetch at the head is
+               a small part of a pass */
             if (weight[i] < 0 && ((head[i] + s) & 31) > 14)
                 w -= weight[i];
+#ifdef VC4_ALIGN_STRADDLE
             for (a = head[i]; a < tail[i]; a += len) {
                 len = vc4_insn_len(read16le(cur_text_section->data + a));
                 if (((a + s) & 31) + len > 32)
                     w += weight[i] < 0 ? -weight[i] : weight[i];
             }
+#else
+            (void)a, (void)len, (void)tail;
+#endif
         }
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
@@ -1737,8 +1788,13 @@ fail:
         tail[nh] = done ? vc4_relax_map(vc4_br_start(b), sav) + vc4_br_len(b)
                         : vc4_br_end(b);
         weight[nh] = 1 << (2 * (k < 8 ? k : 8));
-        if (j == nb_brs)
-            weight[nh] = -weight[nh];
+        if (j == nb_brs) {   /* innermost: tight unless it polls hardware */
+            int h0 = b->tgt, t0 = vc4_br_end(b);
+            for (j = 0; j < nb_hwp && !(hwp[j] >= h0 && hwp[j] < t0); j++)
+                ;
+            if (j == nb_hwp)
+                weight[nh] = -weight[nh];
+        }
         nh++;
     }
     tcc_free(sav);
