@@ -52,6 +52,10 @@
 #define USING_GLOBALS
 #include "tcc.h"
 
+static void o16(unsigned h);
+#define VC4_EMIT16(h) o16(h)
+#include "vc4-enc.h"
+
 ST_DATA const char * const target_machine_defs =
     "__vc4__\0"
     "__VC4__\0"
@@ -102,6 +106,7 @@ static int r6_used;   /* r6 (scratch, callee-saved) written */
    and "rts", as GCC's. */
 #define VC4_LEAF_ARGS 4
 static int fn_leaf, argrv_off[VC4_LEAF_ARGS], argrv_reg[VC4_LEAF_ARGS], nb_argrv;
+static int argrv_sz[VC4_LEAF_ARGS];
 
 /* a pending p++ on the pointer register variable rv (vc4_inc_regvar) */
 static struct { int rv, d, on; } pinc;
@@ -136,6 +141,10 @@ static void vc4_br_add(int pos, int kind, int fuse)
 #define REGVAR_FREE 1   /* no frame slot is at a positive offset */
 #define REGVAR_TEMP 3   /* a value kept across a call (vc4_save_regs) */
 static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind, regvar_off_func;
+/* the load size code (vc4_accsz) of each register variable's type: a
+   char, short or _Bool variable's register always holds its value zero
+   or sign extended, as a load from memory gives it */
+static int regvar_sz[REGVAR_MAX];
 
 /* a free register variable index, or -1. r8-r15 have the 16-bit forms
    and the fused compare-and-branch, so they go to the names the scan
@@ -178,7 +187,8 @@ static int vc4_regvar_name(int v, CType *type)
     if (func_var || regvar_off_func)
         return 0;
     if ((type->t & (VT_VOLATILE | VT_ARRAY | VT_VLA))
-        || (bt != VT_INT && bt != VT_PTR))
+        || (bt != VT_INT && bt != VT_PTR && bt != VT_BYTE && bt != VT_SHORT
+            && bt != VT_BOOL))
         return 0;
     v &= ~SYM_FIELD;
     for (i = 0; i < nb_regvar_ids; i++)
@@ -192,14 +202,17 @@ static int vc4_regvar_wanted(int v, CType *type)
     return vc4_regvar_free(v) >= 0 && vc4_regvar_name(v, type);
 }
 
-/* take a free register variable for slot fc of name v; returns its
-   register */
-static int vc4_regvar_take(int v, int fc)
+static int vc4_accsz(CType *type, int is_store);
+
+/* take a free register variable for slot fc of name v and type type;
+   returns its register */
+static int vc4_regvar_take(int v, int fc, CType *type)
 {
     int i = vc4_regvar_free(v);
     while (nb_regvar <= i)
         regvar_off[nb_regvar++] = REGVAR_FREE;
     regvar_off[i] = fc;
+    regvar_sz[i] = vc4_accsz(type, 0);
     return 8 + i;
 }
 
@@ -262,10 +275,11 @@ ST_FUNC void vc4_local_var(Sym *sym)
     /* in a leaf, r0-r3 first: then often nothing needs saving */
     if ((r = vc4_leaf_reg()) >= 0) {
         argrv_off[nb_argrv] = sym->c;
+        argrv_sz[nb_argrv] = vc4_accsz(&sym->type, 0);
         argrv_reg[nb_argrv++] = r;
         reg_classes[r] &= ~RC_INT;
     } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-        vc4_regvar_take(sym->v, sym->c);
+        vc4_regvar_take(sym->v, sym->c, &sym->type);
     }
 }
 
@@ -294,6 +308,19 @@ ST_FUNC void vc4_scope_end(Sym *top, Sym *bottom)
     }
 }
 
+/* the load size code of the register variable in slot fc */
+static int vc4_slot_sz(int fc)
+{
+    int i;
+    for (i = 0; i < nb_argrv; i++)
+        if (argrv_off[i] == fc)
+            return argrv_sz[i];
+    for (i = 0; i < nb_regvar; i++)
+        if (regvar_off[i] == fc)
+            return regvar_sz[i];
+    return VC4_LD;
+}
+
 static int vc4_slot_reg(int fc)
 {
     int i;
@@ -311,9 +338,15 @@ static int vc4_regvar_of(SValue *sv)
 {
     int bt = sv->type.t & VT_BTYPE;
     int r;
-    if (sv->r != (VT_LOCAL | VT_LVAL) || !(bt == VT_INT || bt == VT_PTR))
+    if (sv->r != (VT_LOCAL | VT_LVAL)
+        || !(bt == VT_INT || bt == VT_PTR || bt == VT_BYTE || bt == VT_SHORT
+             || bt == VT_BOOL))
         return -1;
     r = vc4_slot_reg(sv->c.i);
+    /* read as its own type (not through a cast lvalue such as
+       (uint8_t)v): the register is the value */
+    if (r >= 0 && vc4_accsz(&sv->type, 0) != vc4_slot_sz(sv->c.i))
+        return -1;
     if (r >= 0 && pinc.on && r == pinc.rv)
         vc4_inc_flush_sv(NULL);   /* p is read: p++ first */
     return r;
@@ -364,8 +397,6 @@ ST_FUNC void o(unsigned int c)
     o16(c);
 }
 
-#define VC4_EMIT16(h) o16(h)
-#include "vc4-enc.h"
 
 /* ---- small helpers that pick the shortest form ---- */
 
@@ -411,6 +442,23 @@ static void vc4_mov_imm(int rd, int32_t v)
         vc4_alu32i16(VC4_MOV, rd, v);
     else
         vc4_mov48(rd, v);
+}
+
+/* rd = rs zero or sign extended for load size code sz (rd == rs: in place) */
+static void vc4_norm(int rd, int rs, int sz)
+{
+    int op, n;
+    switch (sz) {
+    case VC4_LDB: op = VC4_BMASK, n = 8; break;
+    case VC4_LDSB: op = VC4_SIGNEXT, n = 7; break;
+    case VC4_LDH: op = VC4_BMASK, n = 16; break;
+    case VC4_LDSH: op = VC4_SIGNEXT, n = 15; break;
+    default: vc4_mov_reg(rd, rs); return;
+    }
+    if (rd == rs && VC4_FAST(rd))
+        vc4_alu16i(op, rd, n);
+    else
+        vc4_alu32i(op, VC4_AL, rd, rs, n);
 }
 
 /* rd = ra + v */
@@ -845,10 +893,11 @@ ST_FUNC void load(int r, SValue *sv)
         {
             int pos = ind;
             vc4_mov_reg(r, rr);
-            if (sz == VC4_LD)
+            if (sz == VC4_LD || sz == vc4_slot_sz(fc))
                 la_set(pos, r, LA_MOV, VC4_MOV, rr, 0, 0);
         }
-        sh = (sz == VC4_LDB || sz == VC4_LDSB) ? 8
+        sh = sz == vc4_slot_sz(fc) ? 0   /* the register holds it so */
+           : (sz == VC4_LDB || sz == VC4_LDSB) ? 8
            : (sz == VC4_LDH || sz == VC4_LDSH) ? 16 : 0;
         if (sh) {
             if (sz == VC4_LDSB || sz == VC4_LDSH)
@@ -984,13 +1033,39 @@ ST_FUNC void store(int r, SValue *sv)
         }
     }
     if ((fr == VT_LOCAL || fr == VT_LLOCAL) && vc4_slot_reg(fc) >= 0) {
-        int rv = vc4_slot_reg(fc);
-        if (fr == VT_LLOCAL || sz != VC4_ST) {
+        int rv = vc4_slot_reg(fc), dsz = vc4_slot_sz(fc);
+        if (fr == VT_LLOCAL || vc4_accsz(&sv->type, 0) != dsz) {
             /* a compound literal in typeof or sizeof gets size 0 and may
                sit on a register variable's slot; no code is made */
             if (nocode_wanted)
                 return;
             tcc_error("VC4: internal: register variable used as memory");
+        }
+        if (dsz != VC4_LD) {
+            /* char, short, _Bool: kept extended. A constant is stored
+               extended at once */
+            if (sv == vtop - 1 && vtop->r == r && la.end == ind
+                && la.rd == r && la.kind == LA_MOVI && vc4_label_ind != ind
+                && !nocode_wanted) {
+                int32_t c = la.c;
+                c = dsz == VC4_LDB ? (uint8_t)c : dsz == VC4_LDSB ? (int8_t)c
+                  : dsz == VC4_LDH ? (uint16_t)c : (int16_t)c;
+                ind = la.pos;
+                la.end = lm.end = -1;
+                vc4_mov_imm(rv, c);
+            } else {
+                vc4_norm(rv, r, dsz);
+                la.end = -1;
+            }
+            if (sv == vtop - 1 && vtop->r == r) {
+                /* the assignment's value is the variable's now */
+                vtop->r = VT_LOCAL | VT_LVAL;
+                vtop->r2 = VT_CONST;
+                vtop->c.i = fc;
+                vtop->type = sv->type;
+                vtop->sym = sv->sym;
+            }
+            return;
         }
         if (sv == vtop - 1 && vtop->r == r && la_retarget(r, rv)) {
             /* the stored value is now the variable itself */
@@ -1258,11 +1333,15 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
                 && vc4_regvar_name(sym->v, &sym->type)) {
                 /* stays in rn, which is no longer allocated */
                 argrv_off[nb_argrv] = loc;
+                argrv_sz[nb_argrv] = vc4_accsz(&sym->type, 0);
                 argrv_reg[nb_argrv++] = n;
                 reg_classes[n] &= ~RC_INT;
+                if (argrv_sz[nb_argrv - 1] != VC4_LD)
+                    vc4_norm(n, n, argrv_sz[nb_argrv - 1]);
                 n++;
             } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-                vc4_mov_reg(vc4_regvar_take(sym->v, loc), n++);
+                int rv = vc4_regvar_take(sym->v, loc, &sym->type);
+                vc4_norm(rv, n++, vc4_accsz(&sym->type, 0));
             } else {
                 vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
             }
@@ -1278,9 +1357,10 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
    value for x++). Returns 0 when tccgen.c's generic path must do it. */
 ST_FUNC int vc4_inc_regvar(int post, int d)
 {
-    int rv = vc4_regvar_of(vtop), r = 0, align;
+    int rv = vc4_regvar_of(vtop), r = 0, align, sz;
 
-    if (rv < 0 || nocode_wanted)
+    /* _Bool: tccgen.c's path (x++ sets it to 1) */
+    if (rv < 0 || nocode_wanted || (vtop->type.t & VT_BTYPE) == VT_BOOL)
         return 0;
     vc4_inc_flush_sv(NULL);   /* an earlier p++ */
     if ((vtop->type.t & VT_BTYPE) == VT_PTR) {
@@ -1306,6 +1386,10 @@ ST_FUNC int vc4_inc_regvar(int post, int d)
     li.end = ind, li.rd = rv, li.d = d;
     if (d < -8 || d > 7)
         li.end = -1;
+    if ((sz = vc4_slot_sz(vtop->c.i)) != VC4_LD) {
+        vc4_norm(rv, rv, sz);   /* char, short: wraps as in memory */
+        li.end = -1;
+    }
     if (post) {
         vtop->r = r;
         vtop->r2 = VT_CONST;

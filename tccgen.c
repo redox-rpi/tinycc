@@ -8969,8 +8969,7 @@ static int regvar_spec(int t, int prev, int *bad)
 {
     Sym *s;
     switch (t) {
-    case TOK_CHAR: case TOK_SHORT: case TOK_BOOL: case TOK_FLOAT:
-    case TOK_DOUBLE: case TOK_STRUCT: case TOK_UNION:
+    case TOK_FLOAT: case TOK_DOUBLE: case TOK_STRUCT: case TOK_UNION:
     case TOK_STATIC: case TOK_EXTERN: case TOK_TYPEDEF:
     case TOK_VOLATILE1: case TOK_VOLATILE2: case TOK_VOLATILE3:
         *bad = 1;
@@ -8982,12 +8981,14 @@ static int regvar_spec(int t, int prev, int *bad)
     case TOK_INT: case TOK_UNSIGNED: case TOK_SIGNED1: case TOK_SIGNED2:
     case TOK_SIGNED3: case TOK_CONST1: case TOK_CONST2: case TOK_CONST3:
     case TOK_REGISTER: case TOK_AUTO: case TOK_ENUM: case TOK_VOID:
+    case TOK_CHAR: case TOK_SHORT: case TOK_BOOL:
         return 1;
     }
     if (t >= TOK_UIDENT && (s = sym_find(t)) && (s->type.t & VT_TYPEDEF)) {
         int bt = s->type.t & VT_BTYPE;
         if ((s->type.t & (VT_ARRAY | VT_VOLATILE))
-            || (bt != VT_INT && bt != VT_PTR))
+            || (bt != VT_INT && bt != VT_PTR && bt != VT_BYTE
+                && bt != VT_SHORT && bt != VT_BOOL))
             *bad = 1;
         return 2;
     }
@@ -9002,7 +9003,7 @@ static TokenString *regvar_scan_body(Sym *func)
     int depth = 0, loop_level[16], nloop = 0, hdr = -1, want_body = 0, has_asm = 0;
     int stmt_level[16], nstmt = 0;
     /* declarations: names declared only as arrays, statics or types that
-       cannot be in a register (char, short, _Bool, struct, ...: not as
+       cannot be in a register (struct, union, floating point, ...: not as
        pointers to them) are left out, so that they do not take the places
        of names that can be (vc4-gen.c gives the first picked names the
        registers with 16-bit forms). dst: 1 in a declaration; dbad: its
@@ -9169,7 +9170,8 @@ static TokenString *regvar_scan_body(Sym *func)
                 int bt = s->type.t & VT_BTYPE;
                 if (v[i].w == 1)
                     v[i].w = 2;
-                if ((s->type.t & VT_VOLATILE) || (bt != VT_INT && bt != VT_PTR))
+                if ((s->type.t & VT_VOLATILE) || (bt != VT_INT && bt != VT_PTR
+                    && bt != VT_BYTE && bt != VT_SHORT && bt != VT_BOOL))
                     v[i].bad++;
                 else
                     v[i].ok++;
