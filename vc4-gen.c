@@ -1531,8 +1531,15 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
                crc32's head at offset 2..14, 4.16-4.21 s at 26..30) */
             /* only tight loops: in a longer one the fetch at the head is
                a small part of a pass */
-            if (weight[i] < 0 && ((head[i] + s) & 31) > 14)
-                w -= weight[i];
+            /* a tight loop is fastest when it ends exactly at the end of
+               a 32-byte block, next when its head is in the first half
+               of one (pi-tests 1213, crc32's 22-byte loop in fb: 3.11 s
+               ending at the block end, 3.16-3.21 s with the head at
+               2..14, 3.31 s at 18..26, 3.51 s at 30) */
+            if (weight[i] < 0) {
+                int h = (head[i] + s) & 31, e = (tail[i] + s) & 31;
+                w -= weight[i] * (e == 0 ? 0 : h <= 14 ? 1 : 4);
+            }
 #ifdef VC4_ALIGN_STRADDLE
             for (a = head[i]; a < tail[i]; a += len) {
                 len = vc4_insn_len(read16le(cur_text_section->data + a));
