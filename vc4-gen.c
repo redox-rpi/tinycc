@@ -1147,6 +1147,10 @@ static void vc4_free_arg_reg(int i, int nb_args)
 {
     SValue *p;
     int t;
+    /* a call that is never run (the right side of 3 || f(x)): its moves
+       are not emitted, so the value stack must not record them */
+    if (nocode_wanted)
+        return;
     for (p = vc4_vstack(); p < vtop; p++) {
         if ((p->r & VT_VALMASK) != i && p->r2 != i)
             continue;
