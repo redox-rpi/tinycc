@@ -1754,16 +1754,22 @@ ST_FUNC void gen_clear_cache(void);
 /* ------------ vc4-gen.c ------------ */
 #ifdef TCC_TARGET_VC4
 ST_DATA int vc4_label_ind;
-#define REGVAR_MAX 8
-ST_DATA int regvar_ids[REGVAR_MAX];   /* tccgen.c: names wanted in registers */
+#define REGVAR_MAX 16   /* register variables: r8-r23 */
+#ifndef REGVAR_NAMES
+#define REGVAR_NAMES 32 /* names the scan picks: some turn out arrays, structs, chars */
+#endif
+ST_DATA int regvar_ids[REGVAR_NAMES];   /* tccgen.c: names wanted in registers, heaviest first */
 ST_DATA int nb_regvar_ids;
-ST_DATA int regvar_leaf;   /* tccgen.c: the body has no call (as far as the scan sees) */
+ST_DATA int regvar_leaf;
+ST_DATA int regvar_asm;   /* tccgen.c: the body has inline asm */   /* tccgen.c: the body has no call (as far as the scan sees) */
 ST_FUNC void vc4_local_var(Sym *sym);
+ST_FUNC void vc4_scope_end(Sym *top, Sym *bottom);
 ST_FUNC int vc4_inc_regvar(int post, int d);
 ST_FUNC int vc4_loop_branch(int c);
 ST_FUNC SValue *vc4_vstack(void);
 ST_FUNC void vc4_inc_flush(void);
 ST_FUNC void vc4_vpop(void);
+ST_FUNC int vc4_indir_regvar(void);
 ST_FUNC void vc4_note_asm(void);
 ST_FUNC void vc4_note_label_addr(void);
 #endif

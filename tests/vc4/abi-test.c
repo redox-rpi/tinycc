@@ -211,6 +211,62 @@ static int addr_cast(void)
     return x;
 }
 
+/* register variables in r8-r23 (callee-saved): live across calls, with
+   14 of them (stm/ldm r6-r21 is a special case, so r6-r22 is saved)
+   and with 16 */
+static int id(int x) { return x; }
+static int regs14(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10;
+}
+
+static int regs16(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int v11 = s + 11, v12 = s + 12;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10
+             - v11 + v12;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+           + v12 + regs14(t);
+}
+
+/* inline asm in a function with register variables: its clobbers of
+   r8-r23 are saved around it, its operands come in r0-r5 */
+static int asm_regs(int n)
+{
+    int i, s = 0, t = 3;
+    for (i = 0; i < n; i++) {
+#ifdef __vc4__
+        __asm__ volatile("mov r8, r0\n\tmov r9, r0" ::: "r8", "r9");
+        s += i * t;
+        __asm__ volatile("add %0, %1" : "+r"(s) : "r"(i));
+#else   /* the host's reference */
+        s += i * t;
+        s += i;
+#endif
+    }
+    return s + t;
+}
+
+/* a call in code that never runs (3 || f(x)) must not move the
+   register that holds the store's address */
+static int dead_target, *dead_p = &dead_target, **dead_pp = &dead_p;
+static int dead_f(int x) { return x + 1; }
+static int dead_call(int e)
+{
+    **dead_pp = 3 || dead_f(e);
+    **dead_pp += 0 && dead_f(e + 1);
+    return dead_target;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -236,4 +292,8 @@ void run_tests(void)
     printf("data_offsets %d\n", data_offsets());
     a = asr0(-1000001); b = asr0(77);
     printf("asr0 %d %d\n", a, b);
+    a = regs14(3); b = regs16(5); c = regs14(-7); d = regs16(-1);
+    printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
+    printf("asm_regs %d\n", asm_regs(10));
+    printf("dead_call %d\n", dead_call(5));
 }

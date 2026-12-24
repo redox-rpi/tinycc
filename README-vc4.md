@@ -104,13 +104,16 @@ What vc4-tcc does beyond TinyCC's usual code:
   (scope rules).
 - register variables: before a function is compiled, its body's tokens
   are scanned (then replayed); names are weighted by use, ×8 per loop
-  level, and the 8 heaviest that are not file-scope names, never follow a
-  unary `&` and do not appear in inline asm become candidates. Their
-  4-byte scalar locals and parameters live in r8-r15 (callee-saved, 16-bit
-  forms): the prologue's `stm r6-r7,lr` is widened in place to
-  `stm r6-r(7+n),lr`, the epilogue's `ldm` likewise, so a function without
-  them costs nothing. None in variadic functions, functions with stack
-  arguments or with inline asm.
+  level, and the 32 heaviest that are declared as something a register
+  can hold (`int`, pointers, `char`, `short`, `_Bool`), are not file-scope
+  names, never follow a unary `&` and are not inline asm operands become
+  candidates. Their locals and parameters live in r8-r23 (callee-saved;
+  the heaviest in r8-r15 with the 16-bit forms), and a block's registers
+  are reused after it ends. The prologue's `stm r6-r7,lr` is widened in
+  place to `stm r6-r(7+n),lr`, the epilogue's `ldm` likewise, so a
+  function without them costs nothing. None in variadic functions or
+  functions with stack arguments. Values live across a call go to a free
+  r8+ register instead of the frame.
 - leaf functions (no call in the body): parameters and locals stay in
   r0-r3 with no saves; a function that does not use its frame gets no
   frame set-up.
