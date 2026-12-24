@@ -296,6 +296,17 @@ static unsigned ll_calls(unsigned x)
            ^ (unsigned)s ^ (unsigned)(s >> 32);
 }
 
+/* a call in code that never runs (3 || f(x)) must not move the
+   register that holds the store's address */
+static int dead_target, *dead_p = &dead_target, **dead_pp = &dead_p;
+static int dead_f(int x) { return x + 1; }
+static int dead_call(int e)
+{
+    **dead_pp = 3 || dead_f(e);
+    **dead_pp += 0 && dead_f(e + 1);
+    return dead_target;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -326,4 +337,5 @@ void run_tests(void)
     printf("asm_regs %d\n", asm_regs(10));
     printf("widen_regs %d %d %d\n", widen_regs(3), widen_regs(-5), widen_regs(200));
     printf("ll_calls %u %u %u\n", ll_calls(3), ll_calls(0x89abcdefu), ll_calls(0xffffffffu));
+    printf("dead_call %d\n", dead_call(5));
 }
