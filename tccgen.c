@@ -428,9 +428,6 @@ ST_FUNC int tccgen_compile(TCCState *s1)
     gen_inline_functions(s1);
     check_vstack();
     /* end of translation unit info */
-#if TCC_EH_FRAME
-    tcc_eh_frame_end(s1);
-#endif
     tcc_debug_end(s1);
     tcc_tcov_end(s1);
     return 0;
@@ -3050,9 +3047,10 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
 
                 if (compatible)
                     pt = composite_array_bounds(&ct, pt1, pt2);
-                else
-                    pt = pointed_type(&type);
-
+                else {
+                    ct = *pointed_type(&type);
+                    pt = &ct;
+                }
                 if (quals & ~type_qualifiers(pt))
                     parse_btype_qualify(pt, quals);
 
