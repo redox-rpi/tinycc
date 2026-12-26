@@ -641,6 +641,7 @@ typedef struct DLLReference {
 #define TYPE_DIRECT    2 /* type with variable */
 #define TYPE_PARAM     4 /* type declares function parameter */
 #define TYPE_NEST      8 /* nested call to post_type */
+#define TYPE_REF      16 /* postfix declarator constructs a pointer's referenced type */
 
 #define IO_BUF_SIZE 8192
 
@@ -951,6 +952,7 @@ struct TCCState {
     #define qrel s1->qrel
 
     addr_t tls_start, tls_end;
+    int has_static_tls;
     int seen_execstack;
 
 #ifdef TCC_TARGET_RISCV64
@@ -1056,6 +1058,7 @@ struct filespec {
                                 char/short stored in integer registers) */
 #define VT_NONCONST  0x1000  /* VT_CONST, but not an (C standard) integer
                                 constant expression */
+#define VT_UNALIGNED 0x2000  /* address may not have the type's alignment */
 #define VT_MUSTBOUND 0x4000  /* bound checking must be done before
                                 dereferencing value */
 #define VT_BOUNDED   0x8000  /* value is bounded. The address of the
