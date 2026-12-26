@@ -91,3 +91,5 @@ jobs:
       run: |
         git -C rof worktree add -q "$RUNNER_TEMP/rof-gm" "$GPUMON_REV"
         tests/vc4/boot-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"
+    - name: bs-sim (boot screen, #44)
+      run: BENCH=1 tests/vc4/bs-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"
