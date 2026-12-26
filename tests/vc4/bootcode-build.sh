@@ -19,6 +19,9 @@
 #   KEEP=dir          keep bootcode-tcc.{elf,bin}, the TCC objects and the
 #                     GCC images bootcode-gcc-Os.bin, bootcode-gcc-O2.bin there
 #   GCC_O2=0          skip the GCC -O2 build
+#   MONITOR=0         the release build instead of the monitor build
+#   ROF_MAKE="..."    more make variables for bootcode/, e.g. "BOOT=1 HDMI=1"
+#                     (with MONITOR=0: the boot build with diag.c, #66)
 #
 # The checkout needs bootcode/ (branch fat-boot or later) and the upstream
 # headers at the top (hardware.h, vc4_include/); bootcode's Makefile looks
@@ -28,6 +31,8 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 tcc_dir=$(cd "$here/../.." && pwd)
 fw=$(cd "$1" && pwd)
+monitor=${MONITOR:-1}
+read -ra rofmake <<< "MONITOR=$monitor ${ROF_MAKE:-}"
 prefix=${2:-vc4-elf-}
 newlib=$(dirname "$(dirname "$(command -v "${prefix}gcc")")")/vc4-elf/include
 out=$(mktemp -d)
@@ -36,14 +41,17 @@ trap 'rm -rf "$out" ${o2:+"$o2"}' EXIT
 
 [ -e "$fw/firmware" ] || ln -s . "$fw/firmware"
 cd "$fw/bootcode"
-make -s MONITOR=1 CROSS_COMPILE="$prefix" >/dev/null
+# from clean: build/ decides which files are compared, and a build with
+# another MONITOR may have left more there
+make -s clean >/dev/null
+make -s "${rofmake[@]}" CROSS_COMPILE="$prefix" >/dev/null
 # the -D options the Makefile gives GCC (MONITOR, HDMI, MBOX_TRACE, ...),
 # so both compilers see the same configuration; BUILD_ID stays "tcc".
 # eval splits CFLAGS as make's shell would, so quoted values such as
 # -DBUILD_ID='"..."' stay one word; the text comes from the checkout's own
 # Makefile (as trusted as running make on it), not from outside input.
 defs=()
-eval "set -- $(make -pn MONITOR=1 CROSS_COMPILE="$prefix" 2>/dev/null | sed -n 's/^CFLAGS := //p')"
+eval "set -- $(make -pn "${rofmake[@]}" CROSS_COMPILE="$prefix" 2>/dev/null | sed -n 's/^CFLAGS := //p')"
 for a; do case $a in -DBUILD_ID=*) ;; -D*) defs+=("$a") ;; esac; done
 [ ${#defs[@]} -gt 0 ] || { echo "no -D options in bootcode/Makefile's CFLAGS (make -pn found no 'CFLAGS :=' line?)" >&2; exit 1; }
 # the same bootcode with -O2: a copy of bootcode/ with the Makefile's -Os
@@ -55,13 +63,13 @@ if [ "${GCC_O2:-1}" != 0 ]; then
 	rm -rf "$o2/build"
 	sed -i 's/ -Os / -O2 /' "$o2/Makefile"
 	grep -q ' -O2 ' "$o2/Makefile" || { echo "bootcode/Makefile has no ' -Os ' to change" >&2; exit 1; }
-	make -s -C "$o2" MONITOR=1 CROSS_COMPILE="$prefix" \
+	make -s -C "$o2" "${rofmake[@]}" CROSS_COMPILE="$prefix" \
 		BUILD_ID="$(git -C "$fw" describe --always --dirty 2>/dev/null || echo unknown)-O2" >/dev/null
 fi
 files=${TCC_FILES:-$(cd build && ls *.c.o *.S.o | sed 's/\.c\.o$//; s/\.o$//')}
 
 text() { "${prefix}size" "$1" | awk 'NR==2 { print $1 }'; }
-echo "text sizes of the MONITOR=1 build (the release build has no monitor)"
+echo "text sizes of the ${rofmake[*]} build"
 printf '%-10s %8s %8s %6s %8s %6s\n' file "GCC -Os" TCC factor "GCC -O2" factor
 gt=0 tt=0 g2t=0 objs=$(cd build && ls *.c.o *.S.o)
 for f in $files; do
@@ -110,12 +118,12 @@ else
 		-T ../linker.ld $objs $tccobjs -lgcc -o "$out/bootcode-tcc.elf")
 	"${prefix}objcopy" -O binary "$out/bootcode-tcc.elf" "$out/bootcode-tcc.bin"
 fi
-printf 'bootcode.bin (MONITOR=1): GCC %d bytes, with TCC objects %d bytes\n' \
+printf 'bootcode.bin (%s): GCC %d bytes, with TCC objects %d bytes\n' "${rofmake[*]}" \
 	"$(stat -c %s build/bootcode.bin)" "$(stat -c %s "$out/bootcode-tcc.bin")"
 cp build/bootcode.bin "$out/bootcode-gcc-Os.bin"
 if [ -n "$o2" ]; then
 	cp "$o2/build/bootcode.bin" "$out/bootcode-gcc-O2.bin"
-	printf 'bootcode.bin (MONITOR=1) with GCC -O2: %d bytes\n' "$(stat -c %s "$out/bootcode-gcc-O2.bin")"
+	printf 'bootcode.bin (%s) with GCC -O2: %d bytes\n' "${rofmake[*]}" "$(stat -c %s "$out/bootcode-gcc-O2.bin")"
 	rm -rf "$o2"
 fi
 if [ -n "${KEEP:-}" ]; then
