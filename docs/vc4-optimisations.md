@@ -123,8 +123,9 @@ What the ablation shows:
 
 ## Candidates for vc4-tcc, ranked
 
-Status: items 1–5 and 6 are in vc4-tcc; 7 was tried and gains little
-before 6 (draft [PR #35](https://github.com/redox-rpi/tinycc/pull/35)).
+Status: items 1–6 and 15 are in vc4-tcc. Item 7 was tried before and
+after 6 and makes B1 larger at every setting
+([PR #35](https://github.com/redox-rpi/tinycc/pull/35), closed).
 Item 6 as built: up to 16 register variables in r8–r23 (the hottest
 names in r8–r15, where the 16-bit forms and the fused branches reach),
 registers freed at the end of a block and reused, `char`, `short` and
@@ -208,9 +209,19 @@ Broadcom's closed `bootcode.bin` and `start.elf` were not used for this
 page. Any study of them stays internal: notes on behaviour only, no code,
 nothing published (same rule as rpi-open-firmware's README).
 
-## Next steps
+## Where it stands
 
-1. Add B3s to `tests/vc4` (as `fat-sim.sh BENCH=1`), so the CI and the nightly can report it.
-2. Inlining (7) again on top of 6: B3s's pixel loop and B1's 71 small functions are what is left.
-3. The rest of B1 after 6 is mostly repeated loads of the same value (`ldb r0,(r8)` three times in a row in `vprintf`) and moves into argument registers: common subexpressions within a statement and loading straight into the target register.
-4. A vector `memcpy`/`memset` for the firmware: this needs the firmware session's agreement.
+After items 1–6 and 15, B1 is 18,158 bytes against GCC's 14,526 (1.25×). B4 is 1.02× GCC and B3s 1.04×.
+
+What else was measured on vc4-tcc's own output, with the most each could save in B1:
+- **Inlining (item 7):** B1 grows by 430 bytes at the smallest useful setting. B3s gains 2 %, but only at +2.3 KB.
+- **Merging equal code tails (item 13):** about 24 bytes. GCC's 1 KB comes from code shapes that vc4-tcc does not produce.
+- **Constants and addresses loaded again:** about 80 bytes. Hardware addresses close to each other are not shared by GCC either.
+- **The same value loaded twice:** about 50 bytes.
+
+The rest of the gap is spread over the whole code:
+- register copies around calls and assignments;
+- 32-bit constant moves;
+- calls GCC inlines.
+
+Closing it needs a register allocator over a whole function, on an intermediate representation, which TinyCC's one-pass design does not have.

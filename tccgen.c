@@ -3460,6 +3460,10 @@ error:
                 goto done;
             /* ss <= 4 here */
             if (ds <= 4 && !(dbt == (VT_SHORT | VT_UNSIGNED) && sbt == VT_BYTE)) {
+#ifdef TCC_TARGET_VC4
+                if (vc4_widen_regvar())
+                    goto done;
+#endif
                 gv(RC_INT);
                 goto done; /* no 64bit envolved */
             }
@@ -9124,7 +9128,9 @@ static TokenString *regvar_scan_body(Sym *func)
                      || (prev == '(' && pprev == TOK_FOR))) {
             dbad = 0;
             if (regvar_spec(t, prev, &dbad))
-                dst = 1, dpl = plevel, dlv = level, dptr = dtag = 0, dexp = 1;
+                dst = 1, dpl = plevel, dlv = level, dptr = 0, dexp = 1,
+                /* a tag after struct/union/enum is no declared name */
+                dtag = t == TOK_STRUCT || t == TOK_UNION || t == TOK_ENUM;
         } else if (dst) {
             if (dtag) {
                 dtag = 0;   /* struct/union/enum tag */
