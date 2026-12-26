@@ -2185,6 +2185,30 @@ static void gen_opl(int op)
             gen_op('+');
             gen_op('+');
         } else if (op == '+' || op == '-') {
+#ifdef TCC_TARGET_VC4
+            /* no carry flag on VC4 (as GCC does): R = L1 op L2, then the
+               carry is R < L1 for '+' and the borrow R > L1 for '-' */
+            vswap();
+            gv_dup();
+            vrott(3);
+            /* stack: H1 H2 L1' L2 L1 */
+            vswap();
+            gen_op(op);
+            /* stack: H1 H2 L1' R */
+            gv_dup();
+            vrott(3);
+            vswap();
+            /* stack: H1 H2 R R' L1' */
+            gen_op(op == '+' ? TOK_ULT : TOK_UGT);
+            /* stack: H1 H2 R C */
+            vswap();
+            vrott(4);
+            /* stack: R H1 H2 C */
+            gen_op('+');
+            gen_op(op);
+            lbuild(t);
+            break;
+#endif
             /* XXX: add non carry method too (for MIPS or alpha) */
             if (op == '+')
                 op1 = TOK_ADDC1;
@@ -3831,7 +3855,13 @@ ST_FUNC void vstore(void)
                 vpush_helper_func(TOK_memmove4);
             else
 #endif
+#ifdef TCC_TARGET_VC4
+            /* memcpy, as GCC calls for struct copies (the firmware has
+               no memmove); a copy onto itself is harmless for it */
+            vpush_helper_func(TOK_memcpy);
+#else
             vpush_helper_func(TOK_memmove);
+#endif
             vrott(4);
             gfunc_call(3);
         }

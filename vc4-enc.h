@@ -37,6 +37,8 @@ enum {
     VC4_ADDS16, VC4_SIGNEXT, VC4_NEG, VC4_LSR, VC4_MSB, VC4_SHL, VC4_BREV,
     VC4_ASR, VC4_ABS
 };
+/* 32-bit forms only: the high word of an unsigned 32x32 multiply */
+#define VC4_MULHD_UU 35
 
 /* the 4-bit opcodes of the 16-bit "op rd, #uimm5" form */
 static const signed char vc4_op4[32] = {
