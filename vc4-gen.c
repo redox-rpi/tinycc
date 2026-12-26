@@ -122,6 +122,13 @@ static int r6_used;   /* r6 (scratch, callee-saved) written */
    and "rts", as GCC's. */
 #define VC4_LEAF_ARGS 4
 static int fn_leaf, argrv_off[VC4_LEAF_ARGS], argrv_reg[VC4_LEAF_ARGS], nb_argrv;
+
+/* Stack arguments lie above the registers the prologue saves, whose
+   number gfunc_epilog fixes (r8.. for the register variables). The
+   prologue copies each word with a 32-bit "ld rd,(r7+off)" into a frame
+   slot or a register variable; the epilog patches off once it knows. */
+#define SARG_MAX 32
+static int sarg_pos[SARG_MAX], sarg_off[SARG_MAX], sarg_rd[SARG_MAX], nb_sarg;
 static int argrv_sz[VC4_LEAF_ARGS];
 
 /* a pending p++ on the pointer register variable rv (vc4_inc_regvar) */
@@ -156,7 +163,7 @@ static void vc4_br_add(int pos, int kind, int fuse)
    stack arguments. */
 #define REGVAR_FREE 1   /* no frame slot is at a positive offset */
 #define REGVAR_TEMP 3   /* a value kept across a call (vc4_save_regs) */
-static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind, regvar_off_func;
+static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind;
 /* the load size code (vc4_accsz) of each register variable's type: a
    char, short or _Bool variable's register always holds its value zero
    or sign extended, as a load from memory gives it */
@@ -200,7 +207,7 @@ static int vc4_regvar_free(int v)
 static int vc4_regvar_name(int v, CType *type)
 {
     int i, bt = type->t & VT_BTYPE;
-    if (func_var || regvar_off_func)
+    if (func_var)
         return 0;
     if ((type->t & (VT_VOLATILE | VT_ARRAY | VT_VLA))
         || (bt != VT_INT && bt != VT_PTR && bt != VT_BYTE && bt != VT_SHORT
@@ -1230,7 +1237,7 @@ static void vc4_free_arg_reg(int i, int nb_args)
    register variables) instead of the frame; values in r8-r23 survive
    the call as they are. The register is free again once nothing on the
    value stack holds it. Not in functions whose saved registers have a
-   fixed layout (variadic, stack arguments) or with inline asm. */
+   fixed layout (variadic) or with inline asm. */
 /* move p's register (one of r0-r5) to a free one of r8-r23, for p and
    every entry up to end that holds it; 0 if not possible */
 static int vc4_keep_reg(SValue *p, SValue *end)
@@ -1238,7 +1245,7 @@ static int vc4_keep_reg(SValue *p, SValue *end)
     SValue *q;
     int r = p->r & VT_VALMASK, i;
     if (r >= VT_CONST || r > 5 || p->r2 < VT_CONST || nocode_wanted
-        || func_regsave || regvar_off_func || regvar_asm
+        || func_regsave || regvar_asm
         || (i = vc4_regvar_free_from(0)) < 0)
         return 0;
     while (nb_regvar <= i)
@@ -1336,6 +1343,21 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int 
        r7 + 0, 4, 8      saved r6, r7, lr
        r7 + 12 .. 32     r0 .. r5
        r7 + 36 ...       stack arguments                                  */
+/* rd = the stack argument word at addr (offset above the frame pointer
+   with r6, r7, lr saved), patched by gfunc_epilog */
+static void vc4_stack_arg(int rd, int addr)
+{
+    if (nb_sarg == SARG_MAX)
+        tcc_error("VC4: more than %d words of stack arguments", SARG_MAX);
+    if (rd == TREG_R6)
+        r6_used = 1;
+    fp_used = 1;
+    sarg_pos[nb_sarg] = ind;
+    sarg_off[nb_sarg] = addr + VC4_FP_BIAS;
+    sarg_rd[nb_sarg++] = rd;
+    vc4_ldst32(VC4_LD, rd, FP, addr + VC4_FP_BIAS);
+}
+
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
     CType *func_type = &func_sym->type;
@@ -1375,17 +1397,10 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     func_sub_sp_offset = ind;
     vc4_alu32i16(VC4_ADD, VC4_SP, 0); /* patched by gfunc_epilog */
     addr = func_regsave ? 36 : 12;
-    /* stack arguments sit above the saved registers, at offsets fixed
-       here: a function with any keeps its variables in memory */
-    regvar_off_func = 0;
-    for (i = (func_vt.t & VT_BTYPE) == VT_STRUCT, sym = func_type->ref;
-         (sym = sym->next) != NULL; i++)
-        if ((sym->type.t & VT_BTYPE) == VT_LLONG)
-            i++;   /* two words */
-    regvar_off_func = i > 6;
+    nb_sarg = 0;
     sym = func_type->ref;
     i = func_vt.t & VT_BTYPE;
-    fn_leaf = regvar_leaf && !func_regsave && !regvar_off_func
+    fn_leaf = regvar_leaf && !func_regsave
         && i != VT_STRUCT && i != VT_LLONG && !is_float(i)
         && !tcc_state->do_bounds_check && !tcc_state->test_coverage;
     nb_argrv = 0;
@@ -1405,9 +1420,17 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         if ((sym->type.t & VT_BTYPE) == VT_LLONG) {
             /* two words, low first, in the next two registers; one
                starting in r5 has its high word on the stack (as GCC) */
-            if (n >= 6) {
+            if (n >= 6 && func_regsave) {
                 gfunc_set_param(sym, addr, 0);
                 addr += 8;
+            } else if (n >= 6) {
+                loc = (loc - 8) & -8;
+                vc4_stack_arg(TREG_R6, addr);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + VC4_FP_BIAS);
+                vc4_stack_arg(TREG_R6, addr + 4);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + 4 + VC4_FP_BIAS);
+                addr += 8;
+                gfunc_set_param(sym, loc, 0);
             } else if (func_regsave) {
                 /* r0-r5 and the stack arguments lie in one row */
                 gfunc_set_param(sym, 12 + 4 * n, 0);
@@ -1420,9 +1443,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
                 if (n < 6) {
                     vc4_ldst(VC4_ST, n++, FP, loc + 4 + VC4_FP_BIAS);
                 } else {
-                    vc4_ldst(VC4_LD, TREG_R6, FP, addr + VC4_FP_BIAS);
+                    vc4_stack_arg(TREG_R6, addr);
                     vc4_ldst(VC4_ST, TREG_R6, FP, loc + 4 + VC4_FP_BIAS);
-                    r6_used = 1;
                     addr += 4;
                     n++;
                 }
@@ -1452,9 +1474,21 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
                 vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
             }
             gfunc_set_param(sym, loc, 0);
-        } else {
+        } else if (func_regsave) {
             gfunc_set_param(sym, addr, 0);
             addr += 4;
+        } else {
+            loc -= 4;
+            if (vc4_regvar_wanted(sym->v, &sym->type)) {
+                int rv = vc4_regvar_take(sym->v, loc, &sym->type);
+                vc4_stack_arg(rv, addr);
+                vc4_norm(rv, rv, vc4_accsz(&sym->type, 0));
+            } else {
+                vc4_stack_arg(TREG_R6, addr);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + VC4_FP_BIAS);
+            }
+            addr += 4;
+            gfunc_set_param(sym, loc, 0);
         }
     }
 }
@@ -1922,6 +1956,13 @@ ST_FUNC void gfunc_epilog(void)
         saved_ind = ind;
         ind = regpush_ind;
         vc4_push_r6_r7_lr_n(n);
+        /* the stack arguments: n more words saved below them */
+        for (i = 0; i < nb_sarg; i++) {
+            if (!VC4_FITS_S(sarg_off[i] + 4 * n, 12))
+                tcc_error("VC4: stack arguments out of reach");
+            ind = sarg_pos[i];
+            vc4_ldst32(VC4_LD, sarg_rd[i], FP, sarg_off[i] + 4 * n);
+        }
         ind = saved_ind;
     }
     saved_ind = ind;
@@ -1936,6 +1977,7 @@ ST_FUNC void gfunc_epilog(void)
             brs[nb_brs - 1].imm = func_sub_sp_offset + 4 - del;
     }
     fn_leaf = 0;
+    nb_sarg = 0;
     vc4_relax();
 }
 

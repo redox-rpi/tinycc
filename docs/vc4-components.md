@@ -84,7 +84,13 @@ in `rts`.
   (and the epilogue's `ldm` too), so functions without register
   variables cost nothing extra; n = 14 (`stm r6-r21`) is not used, as
   that encoding is a special case in resim and r6–r22 is saved instead.
-  Not used in variadic functions or functions with stack arguments.
+  Not used in variadic functions. Stack arguments (more than six
+  argument words) lie above the saved registers, whose number is known
+  only at the end: the prologue copies each word with a 32-bit
+  `ld rd,(r7+off)` into its frame slot or register variable, and the
+  epilogue patches `off` once the push is fixed (#44: the boot screen's
+  `text()` with eight arguments had kept everything in memory and drew
+  4x slower than GCC's build on the Pi, Test 1324).
   Inline asm is allowed: its operands are in r0–r5, and r8–r23 it
   clobbers are saved around it. A parameter used once counts as used
   twice: it arrives in a register, and moving it to r8.. costs no more
@@ -232,6 +238,7 @@ resim runs about 20 M VC4 instructions per second per core.
 | `fb-sim.sh` (+ `fb-sim-main.c`) | the firmware's frame buffer pattern and `crc32` (B3s of #13), built by TCC and by GCC `-Os`, in resim must print what a host build prints; `BENCH=1` counts instructions |
 | `fat-sim.sh` (+ `fat-sim-main.c`) | the firmware's `fat.c` from TCC reads FAT16 and FAT32 card images in resim; `BENCH=1` counts instructions, `PROF=dir` per function |
 | `bootcode-build.sh` | the firmware's whole `bootcode/` from TCC, sizes against GCC; `LINK=tcc` also links it with TCC and checks `linker.ld`'s limits (12 KB stack, trampoline ≤ 2 KB) on the map |
+| `bs-sim.sh` | rpi-open-firmware's boot screen (`bootcode/bootscreen.c`, #44) built by TCC and by GCC `-Os`, run in resim with the firmware's own harness (`bootcode/tests/bootscreen-sim-main.c`, the rest by GCC): both must print the same panel results; `BENCH=1` counts instructions (most of them the harness's) |
 | `boot-sim.sh` (+ `boot-sim.mmio`) | rpi-open-firmware's bootcode boots in resim, built by GCC and with TCC objects, and must print the same: the monitor build with the GPU monitor's files from TCC (rof #66) runs `v3d`, `v3dpc`, `regs`, `hdmistat`, `bs`, `temp`; the release build, all from TCC, up to its `M1 done` line. resim models no clocks, SDRAM, V3D or HVS: `boot-sim.mmio` fixes the registers the boot needs, other registers toggle 0/~0 so every wait ends, so the outputs are no real chip's, only the same for both compilers |
 | `tests2-diff.sh` | TinyCC's own test programs (tests/tests2) in resim, compiled by this build and by a reference build; outputs must match |
 | `csmith-diff.sh` | random programs from csmith in the integer subset, host gcc against vc4-tcc in resim, checksums must match; one JSON line per run for the KPIs (tinycc#3) |
