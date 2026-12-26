@@ -1590,19 +1590,22 @@ static int vc4_relax_map(int x, int *sav)
 }
 
 /* Loop placement (tinycc #40). On the Pi's VPU a tight loop (innermost,
-   at most 32 bytes, no call, no access to a fixed address) runs at a
-   speed that depends on where it sits in its 32-byte fetch block
-   (pi-tests 1204-1215). crc32's 22-byte loop in `fb` 1080p: 3.11 s when
-   it ends exactly at a block end, 3.16-3.21 s with its head at 2..14,
-   3.31 s at 18..26, 3.51 s at 30. memset's 16-byte loop: 19 % slower
-   with its head at 30, equal elsewhere; memcpy is memory-bound and does
-   not change. The function [start, end) is the last code in the section;
+   at most 32 bytes, no call, no access to a fixed address) loses a cycle
+   per iteration when one of its instructions starts in the 32-byte fetch
+   block after the one its head is in, and two with its head at offset 30
+   (pi-tests 1354: loops of 6-18 bytes at all 16 offsets; straddling a
+   boundary alone costs nothing, a 30-byte loop is flat). Smaller, for
+   crc32 (pi-tests 1213, 1354): a loop that ends exactly at a block end is
+   fastest. The function [start, end) is the last code in the section;
    loop i runs from head[i] to tail[i] (the end of its backward branch),
    weight[i] its weight, negative for an innermost loop without fixed-
-   address access (vc4_relax). Each tight loop scores 0 if it ends at a
-   block end, 1 with its head in the first half, 4 otherwise, times its
-   weight; the function moves by the smallest even shift 0..30 with the
-   least score. The gap before it is filled with nops and never runs; its
+   address access (vc4_relax). A function moves only if one of its tight
+   loops is slow where it is; then each tight loop scores 8 with its head
+   at 30, 4 with an instruction starting in the next block, 0 when it
+   ends at a block end and 1 otherwise, times its weight, and the function
+   moves by the smallest even shift 2..30 with the least score (rule TG,
+   pi-tests 1355: as fast as always aiming at the block end, at about half
+   the code). The gap before it is filled with nops and never runs; its
    relocations and symbol move with it. */
 static int vc4_insn_len(unsigned h)
 {
@@ -1613,7 +1616,8 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
                             int start, int end)
 {
     unsigned char *d;
-    int s, i, best = 0, bestw = -1, w, a, len, hp, ep;
+    int s, i, best = 0, bestw = -1, w, a, len, hp, ep, sc, slow;
+    int *last;
     ElfW_Rel *rel;
 
     /* tight: innermost (negative weight, see vc4_relax), at most 32
@@ -1644,18 +1648,36 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
     if (cur_text_section->sh_addralign < 32)
         cur_text_section->sh_addralign = 32;
 
+    last = tcc_malloc(n * sizeof *last);
+    for (i = 0; i < n; i++) {   /* last[i]: start of the last instruction */
+        last[i] = head[i];
+        if (weight[i] > 0)
+            continue;
+        for (a = head[i]; a < tail[i]; a += len)
+            last[i] = a, len = vc4_insn_len(read16le(cur_text_section->data + a));
+    }
     for (s = 0; s < 32; s += 2) {
-        for (i = w = 0; i < n; i++) {
+        for (i = w = slow = 0; i < n; i++) {
             if (weight[i] > 0)
                 continue;
             hp = (head[i] + s) & 31, ep = (tail[i] + s) & 31;
-            w -= weight[i] * (ep == 0 ? 0 : hp <= 14 ? 1 : 4);
+            if (hp == 30)
+                sc = 8;
+            else if (((head[i] + s) ^ (last[i] + s)) & ~31)
+                sc = 4;
+            else
+                sc = ep == 0 ? 0 : 1;
+            slow |= sc >= 4;
+            w -= weight[i] * sc;
         }
+        if (s == 0 && !slow)
+            break;   /* no slow loop where it is: keep it */
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
         if (w == 0)
             break;
     }
+    tcc_free(last);
     if (best == 0)
         return;
     if (end + best > cur_text_section->data_allocated)
