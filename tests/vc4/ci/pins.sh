@@ -21,8 +21,8 @@ FB_REV=22bbd724d47ff5381b4651e1e43e10344fa2bb8d
 GPUMON_REV=54c0aac540b1f0f7aa00e17e7082cbc1f88aeca2
 
 # VPU simulator for abi-sim, fat-sim and boot-sim: our fork of
-# mgottschlag/resim (MIT): branch boot-check of resim#3 (UART0, timer, L2,
-# MMIO table for boot-sim.sh), on master 17c3620 (redox-rpi/vc4-toolchain's
-# toolchain.lock). After resim#3 is merged: its merge commit here and there.
+# mgottschlag/resim (MIT): master at the merge of resim#3 (UART0, timer, L2,
+# MMIO table for boot-sim.sh); the same commit as redox-rpi/vc4-toolchain's
+# toolchain.lock.
 RESIM_REPO=redox-rpi/resim
-RESIM_REV=46de07eb68532511186dde032730d95d60356682
+RESIM_REV=67c30fa05a082f301e1c05cddd961a843fbb0d84
