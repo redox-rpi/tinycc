@@ -164,6 +164,7 @@ first is large.
 | 12 | **Conditional execution** instead of short branches (VC4 32-bit ALU forms take a condition) | `if-conversion` | −0.1 KB | – | – | medium | worth little to GCC here |
 | 13 | **Merging equal code tails** (the same epilogue or error path in several branches becomes one) | `crossjumping` | **−1 KB** | – | – | medium (on the emitted code, before the function's end is written) | the largest single size pass in GCC |
 | 14 | **Complete unrolling of short constant loops** (`for (k = 0; k < 8; k++)` with a small body), by replaying the body's tokens (loop rotation already replays tokens) | `-O3` complete peeling (`cunroll`) | +0.1 KB | – | **−25 M more after #2 and #3: B3s below GCC `-Os`** | medium | goes beyond GCC `-Os`: GCC does this only at `-O3` |
+| 15 | **Loop placement:** tight loops placed in the VPU's 32-byte fetch blocks ([#40](https://github.com/redox-rpi/tinycc/issues/40)) | `-falign-loops` (GCC aligns loop heads to 32 bytes, not to the loop end) | +0.5 KB | – | – (resim does not model fetch) | small | done; on the Pi up to −11 % for `fb` (crc32), −16 % for `memset` against a bad placement |
 
 Taken together:
 - **Items 1 to 5** are all small. They would bring vc4-tcc to about:
