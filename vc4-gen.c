@@ -1610,17 +1610,38 @@ static void vc4_align_loops(int *head, int *tail, int *weight, int n,
     if (cur_text_section->sh_addralign < 32)
         cur_text_section->sh_addralign = 32;
 
+    {
+    /* EXPERIMENT (tinycc #40, Test 1354): VC4_LOOP_RULE=TE|TF|TG|off */
+    const char *rule = getenv("VC4_LOOP_RULE");
+    int r = !rule || !strcmp(rule, "TE") ? 0 : !strcmp(rule, "TF") ? 1
+          : !strcmp(rule, "TG") ? 2 : 3;
+    if (r == 3)
+        return;
     for (s = 0; s < 32; s += 2) {
+        int bad = 0;
         for (i = w = 0; i < n; i++) {
+            int last = head[i], cross;
             if (weight[i] > 0)
                 continue;
+            for (a = head[i]; a < tail[i]; a += len)
+                last = a, len = vc4_insn_len(read16le(cur_text_section->data + a));
             hp = (head[i] + s) & 31, ep = (tail[i] + s) & 31;
-            w -= weight[i] * (ep == 0 ? 0 : hp <= 14 ? 1 : 4);
+            cross = ((head[i] + s) & ~31) != ((last + s) & ~31);
+            bad |= hp == 30 || cross;
+            if (r == 0)
+                w -= weight[i] * (ep == 0 ? 0 : hp <= 14 ? 1 : 4);
+            else if (r == 1)
+                w -= weight[i] * (hp == 30 ? 4 : cross ? 2 : 0);
+            else
+                w -= weight[i] * (hp == 30 ? 8 : cross ? 4 : ep == 0 ? 0 : 1);
         }
+        if (r == 2 && s == 0 && !bad)
+            break;   /* TG: move only functions with a bad loop */
         if (bestw < 0 || w < bestw)
             best = s, bestw = w;
         if (w == 0)
             break;
+    }
     }
     if (best == 0)
         return;
