@@ -307,6 +307,30 @@ static int dead_call(int e)
     return dead_target;
 }
 
+/* stack arguments in functions with register variables (#44): the
+   saved registers grow with them, the arguments stay where the caller
+   put them */
+static int sa_g(int x) { return x * 3 + 1; }
+static int stack_args(int a, int b, int c, int d, int e, int f, short g,
+                      unsigned char h, int *p)
+{
+    int i, s = 0;
+    short *pg = &g;
+    for (i = 0; i < h; i++)
+        s += sa_g(i + g) ^ (a + b * c - d + e * f);
+    *p = s;
+    return s + *pg + h;
+}
+static unsigned long long ll_stack(int a, int b, int c, int d, int e, int f,
+                                   unsigned long long g, int h)
+{
+    int i;
+    unsigned long long s = 0;
+    for (i = 0; i < h; i++)
+        s += g * (unsigned)(a + i) + sa_g(b + c + d + e + f);
+    return s;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -338,4 +362,10 @@ void run_tests(void)
     printf("widen_regs %d %d %d\n", widen_regs(3), widen_regs(-5), widen_regs(200));
     printf("ll_calls %u %u %u\n", ll_calls(3), ll_calls(0x89abcdefu), ll_calls(0xffffffffu));
     printf("dead_call %d\n", dead_call(5));
+    a = stack_args(1, 2, 3, 4, 5, 6, -7, 200, &b);
+    printf("stack_args %d %d\n", a, b);
+    {
+        unsigned long long l = ll_stack(1, 2, 3, 4, 5, 6, 0x123456789ull, 5);
+        printf("ll_stack %u %u\n", (unsigned)l, (unsigned)(l >> 32));
+    }
 }
