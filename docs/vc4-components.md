@@ -70,9 +70,12 @@ in `rts`.
 
 **Goals** ([#14](https://github.com/redox-rpi/tinycc/issues/14)):
 `-O2` or higher (`tcc_state->optimize >= 2`) chooses speed, anything
-else size. Only loop placement, the length of the duplicated loop
-entry test and complete unrolling depend on it; the other optimisations
-below make code smaller and faster at once and run for both.
+else size. Only the length of the duplicated loop entry test and
+complete unrolling depend on it; the other optimisations below make code
+smaller and faster at once and run for both. Loop placement is off for
+both (`-DVC4_LOOP_PLACEMENT=1` builds it in): on the Pi `-O2` with it was
+0.7 % slower in `bs` than `-Os` without it and not faster elsewhere
+(pi-tests 1385, 1387).
 
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
@@ -171,7 +174,7 @@ below make code smaller and faster at once and run for both.
   `b<cc> X; b Y; X:` becomes `b<!cc> Y` when nothing else jumps to the
   `b` (a `?:` whose first value needs no code, #48).
 - *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)),
-  with `-O2` only (#14): after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
+  off unless built with `-DVC4_LOOP_PLACEMENT=1` (#14): after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
   (nops before it, never run) when one of its tight loops sits badly in
   the VPU's 32-byte fetch blocks. A tight loop is innermost, at most 32
   bytes, has no call and no access to a fixed address (hardware polling).

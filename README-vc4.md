@@ -100,7 +100,7 @@ reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
 Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
 (or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
-flag) for the smallest. They differ in three places, marked below; every
+flag) for the smallest. They differ in two places, marked below; every
 other optimisation makes code both smaller and faster and runs for both.
 
 What vc4-tcc does beyond TinyCC's usual code:
@@ -140,8 +140,9 @@ What vc4-tcc does beyond TinyCC's usual code:
   4-byte `#simm16` form; `st rX,(r7+n)` directly followed by
   `ld rY,(r7+n)` becomes `mov rY,rX` or nothing.
 - `p[i]` for bytes: `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
-- loop placement, `-O2` only: a function with a tight loop that would sit
-  badly in the VPU's 32-byte fetch blocks moves by 2-30 bytes (#40).
+- loop placement (#40: a function with a tight loop that would sit badly
+  in the VPU's 32-byte fetch blocks moves by 2-30 bytes) is off for both
+  goals; `-DVC4_LOOP_PLACEMENT=1` builds it in (#14, Tests 1385, 1387).
 - complete unrolling, `-O2` only: `for (k = C0; k < C1; k++)` and
   similar loops with constant bounds that run at most 8 times become
   copies of the body with `k` a constant in each (192 body tokens at

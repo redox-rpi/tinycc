@@ -1611,6 +1611,10 @@ static int vc4_insn_len(unsigned h)
     return h < 0x8000 ? 2 : h < 0xe000 ? 4 : h < 0xf800 ? 6 : 10;
 }
 
+#ifndef VC4_LOOP_PLACEMENT
+#define VC4_LOOP_PLACEMENT 0
+#endif
+
 static void vc4_align_loops(int *head, int *tail, int *weight, int n,
                             int start, int end)
 {
@@ -1964,8 +1968,10 @@ fail:
     tcc_free(sav);
 reset:
     nb_brs = 0;
-    /* only for speed (-O2 or higher): the gaps cost code (tinycc #14) */
-    if (nh && tcc_state->optimize >= 2)
+    /* off for both goals (tinycc #14): on the Pi it gained nothing
+       measurable over no placement and made bs 0.7 % slower (pi-tests
+       1385, 1387); -DVC4_LOOP_PLACEMENT=1 builds it in again */
+    if (nh && VC4_LOOP_PLACEMENT)
         vc4_align_loops(head, tail, weight, nh, fn_start, ind);
     tcc_free(head);
     if (ind != end) {
