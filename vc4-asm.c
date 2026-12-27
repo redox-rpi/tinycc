@@ -248,7 +248,7 @@ static void vc4_asm_alu(TCCState *s1, int op)
             if (VC4_FITS_S(v, 6))
                 vc4_alu32i(op, VC4_AL, rd, ra, v);
             else if (op == VC4_ADD)
-                vc4_add48(rd, ra, v);
+                vc4_add_ri(rd, ra, v);
             else
                 tcc_error("immediate %d out of range", v);
         }

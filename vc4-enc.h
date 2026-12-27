@@ -234,6 +234,23 @@ static inline void vc4_add48(int rd, int ra, uint32_t imm)
     VC4_EMIT16(imm >> 16);
 }
 
+/* add rd, ra, simm16: 4 bytes ("1011 01ss sssd dddd", as GCC's
+   "add r10,sp,256"); rd and ra may differ, unlike vc4_alu32i16 */
+static inline void vc4_add32i16(int rd, int ra, int imm)
+{
+    VC4_EMIT16(0xb400 | ra << 5 | rd);
+    VC4_EMIT16(imm & 0xffff);
+}
+
+/* add rd, ra, imm in 4 bytes when imm fits 16 bits signed, else 6 */
+static inline void vc4_add_ri(int rd, int ra, int32_t imm)
+{
+    if (VC4_FITS_S(imm, 16))
+        vc4_add32i16(rd, ra, imm);
+    else
+        vc4_add48(rd, ra, imm);
+}
+
 /* ld/st rd, (ra + simm27) */
 static inline void vc4_ldst48(int sz, int rd, int ra, int off)
 {
