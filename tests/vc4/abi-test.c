@@ -331,6 +331,25 @@ static unsigned long long ll_stack(int a, int b, int c, int d, int e, int f,
     return s;
 }
 
+/* "?:" (#48): a value below it that does not fit r4/r5 moves to r8-r23,
+   not the frame, and both values meet in one register; an empty first
+   value leaves "b<cc> X; b Y; X:", which becomes one inverted branch */
+static void cond_px(unsigned short *p, unsigned bits, unsigned sh,
+                    unsigned fg, unsigned bg, unsigned n)
+{
+    unsigned b;
+    for (b = 0; b < n; b++)
+        p[b] = bits & (0x80u >> (b >> sh)) ? fg : bg;
+}
+static int cond_mix(int a, int b, int c, int d, int e)
+{
+    return a + (b > c ? sa_g(d) : e) * (c ? (d < e ? d : sa_g(e)) : b);
+}
+static unsigned cond_ll(unsigned long long x, int k, unsigned y)
+{
+    return (unsigned)(k > 2 ? x >> 4 : x) + (y ? y : k) * (x ? 3 : 5);
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -367,5 +386,15 @@ void run_tests(void)
     {
         unsigned long long l = ll_stack(1, 2, 3, 4, 5, 6, 0x123456789ull, 5);
         printf("ll_stack %u %u\n", (unsigned)l, (unsigned)(l >> 32));
+    }
+    {
+        unsigned short px[16];
+        unsigned i, s = 0;
+        cond_px(px, 0xa5, 1, 0x1234, 0xbeef, 16);
+        for (i = 0; i < 16; i++)
+            s = s * 31 + px[i];
+        printf("cond %u %d %d %u %u\n", s, cond_mix(1, 5, 3, 4, 9),
+               cond_mix(2, 1, 0, 7, 8), cond_ll(0x123456789ull, 4, 0),
+               cond_ll(0, 1, 7));
     }
 }

@@ -91,7 +91,7 @@ static struct { int pos, end, ra, rb, imm; } lc = { -1, -1 };
 /* BR_DEL is no branch: imm bytes at pos that are dropped (the frame
    set-up of a function that does not use its frame) */
 enum { BR_B32 = 1, BR_B16, BR_CREG, BR_CIMM, BR_DEL };
-typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st; } VC4Br;
+typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st, inv; } VC4Br;
 static VC4Br *brs;
 static int nb_brs, max_brs, fn_start, fn_reloc, fn_asm;
 static Sym *fn_sym;   /* the function being compiled (vc4_align_loops) */
@@ -148,7 +148,7 @@ static void vc4_br_add(int pos, int kind, int fuse)
         brs = tcc_realloc(brs, max_brs * sizeof *brs);
     }
     b = &brs[nb_brs++];
-    b->pos = pos, b->kind = kind, b->cmp = -1, b->st = 0;
+    b->pos = pos, b->kind = kind, b->cmp = -1, b->st = 0, b->inv = 0;
     if (fuse && lc.end == pos && vc4_label_ind != pos)
         b->cmp = lc.pos, b->ra = lc.ra, b->rb = lc.rb, b->imm = lc.imm;
 }
@@ -1202,7 +1202,6 @@ static void gcall_or_jmp(int is_call)
 /* argument i goes into ri: another value there (an argument not yet
    placed, or a value below the call) moves to a free register instead
    of the frame, to its own argument register if that is free */
-static int vc4_keep_reg(SValue *p, SValue *end);
 
 static void vc4_free_arg_reg(int i, int nb_args)
 {
@@ -1240,7 +1239,7 @@ static void vc4_free_arg_reg(int i, int nb_args)
    fixed layout (variadic) or with inline asm. */
 /* move p's register (one of r0-r5) to a free one of r8-r23, for p and
    every entry up to end that holds it; 0 if not possible */
-static int vc4_keep_reg(SValue *p, SValue *end)
+ST_FUNC int vc4_keep_reg(SValue *p, SValue *end)
 {
     SValue *q;
     int r = p->r & VT_VALMASK, i;
@@ -1258,7 +1257,7 @@ static int vc4_keep_reg(SValue *p, SValue *end)
     return 1;
 }
 
-static void vc4_save_regs(int n)
+ST_FUNC void vc4_save_regs(int n)
 {
     SValue *p;
     int r;
@@ -1703,6 +1702,7 @@ static void vc4_relax(void)
     unsigned char *d = cur_text_section->data, *old;
     int i, j, n, changed, end = ind, *sav, done = 0, nh = 0;
     int *head = NULL, *tail, *weight;
+    VC4Br *bk = NULL;
     ElfW(Sym) *sym;
     ElfW_Rel *rel;
 
@@ -1763,6 +1763,35 @@ static void vc4_relax(void)
         }
         if (b->tgt < fn_start || b->tgt >= end)
             goto reset;
+    }
+
+    /* "b<cc> X; b Y; X:" becomes "b<!cc> Y", and the b a jump to the
+       next instruction, which st 3 below drops (tccgen.c's "c ? a : b"
+       with an a that needs no code). Not if anything jumps to the b.
+       bk: the sites as decoded, back if the rewrite fails. */
+    for (i = 0; i + 1 < nb_brs; i++) {
+        VC4Br *b = &brs[i], *u = &brs[i + 1];
+        int cc = b->kind == BR_CREG || b->kind == BR_CIMM
+                 ? (read16le(d + b->pos) >> 8) & 15 : b->cc;
+        if (b->kind == BR_DEL || cc >= VC4_AL
+            || (u->kind != BR_B32 && u->kind != BR_B16) || u->cc != VC4_AL
+            || u->pos != vc4_br_end(b) || b->tgt != vc4_br_end(u)
+            || u->tgt == vc4_br_end(u))
+            continue;
+        for (j = 0; j < nb_brs && brs[j].tgt != u->pos; j++)
+            ;
+        if (j < nb_brs)
+            continue;
+        if (!bk) {
+            bk = tcc_malloc(nb_brs * sizeof *bk);
+            memcpy(bk, brs, nb_brs * sizeof *bk);
+        }
+        if (b->kind == BR_CREG || b->kind == BR_CIMM)
+            b->inv ^= 1;
+        else
+            b->cc ^= 1;
+        b->tgt = u->tgt;
+        u->tgt = vc4_br_end(u);
     }
 
     /* optimistic start; st 3: an unconditional jump to the next
@@ -1871,6 +1900,8 @@ static void vc4_relax(void)
                 unsigned h1 = read16le(old + (b->pos + 2 - fn_start));
                 memcpy(d + ind, old + (b->pos - fn_start), 2);
                 ind += 2;
+                if (b->inv)
+                    d[ind - 1] ^= 1;   /* cc, bits 8-11 */
                 if (b->kind == BR_CREG)
                     h1 = (h1 & ~0x3ff) | ((off >> 1) & 0x3ff);
                 else
@@ -1896,6 +1927,9 @@ static void vc4_relax(void)
     }
     done = 1;
 fail:
+    if (bk && !done)
+        memcpy(brs, bk, nb_brs * sizeof *bk);
+    tcc_free(bk);
     /* loop heads, at their new addresses if the code was rewritten; a
        loop inside k others weighs 4^k */
     head = tcc_malloc(3 * nb_brs * sizeof *head + 1);
