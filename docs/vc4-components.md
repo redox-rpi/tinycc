@@ -69,16 +69,37 @@ A leaf function with nothing to save has no `stm`/`ldm` at all and ends
 in `rts`.
 
 **Optimisations** (all inside the backend unless noted):
-- *Register variables.* Before a function is compiled, `tccgen.c` scans
-  its tokens once and weights each name by use (×8 per loop level). The 8
-  heaviest locals and parameters live in r8–r15 instead of the frame;
-  names whose address is taken (`&`), names in inline asm and file-scope
-  names are left out. To save r8–r15, the prologue's `stm r6-r7,lr` is
-  widened in place to `stm r6-r(7+n),lr` (and the epilogue's `ldm` too),
-  so functions without register variables cost nothing extra. Not used in
-  variadic functions, functions with stack arguments or with inline asm.
-  A parameter used once counts as used twice: it arrives in a register,
-  and moving it to r8.. costs no more than storing it (#16).
+- *Register variables* (#16). Before a function is compiled, `tccgen.c`
+  scans its tokens once and weights each name by use (×8 per loop level).
+  The scan follows declarations: names declared only as arrays, statics,
+  structs or floating point, names whose address is taken (`&`), names in
+  inline asm operands and file-scope names are left out. Up to 32 names
+  are ranked; the locals and parameters among them get one of the 16
+  registers r8–r23 as they are declared, the heaviest r8–r15 (16-bit
+  forms, fused branches). At the end of a block its variables' registers
+  are free for the next declarations. `int`, pointers, `char`, `short`
+  and `_Bool` qualify; the small types are kept zero or sign extended in
+  their register, as a load would give them. To save the registers, the
+  prologue's `stm r6-r7,lr` is widened in place to `stm r6-r(7+n),lr`
+  (and the epilogue's `ldm` too), so functions without register
+  variables cost nothing extra; n = 14 (`stm r6-r21`) is not used, as
+  that encoding is a special case in resim and r6–r22 is saved instead.
+  Not used in variadic functions. Stack arguments (more than six
+  argument words) lie above the saved registers, whose number is known
+  only at the end: the prologue copies each word with a 32-bit
+  `ld rd,(r7+off)` into its frame slot or register variable, and the
+  epilogue patches `off` once the push is fixed (#44: the boot screen's
+  `text()` with eight arguments had kept everything in memory and drew
+  4x slower than GCC's build on the Pi, Test 1324).
+  Inline asm is allowed: its operands are in r0–r5, and r8–r23 it
+  clobbers are saved around it. A parameter used once counts as used
+  twice: it arrives in a register, and moving it to r8.. costs no more
+  than storing it.
+- *Values across calls* (#16): a value computed before a call and used
+  after it (an argument evaluated before a later call, the left side of
+  `a + f()`) moves to a free r8+ register instead of a frame slot, and
+  argument registers are filled by moves instead of spills where they
+  are already in use.
 - *Leaf functions* (#16): the same scan notes whether the body may call
   (a name, `]` or a non-cast `)` before `(`; an initializer or compound
   literal; struct/union, `long long` or floating point types, also
@@ -96,7 +117,9 @@ in `rts`.
   loop becomes one `addcmpb<cc> rd,#i,rs,top`, as GCC does.
 - *Retargeting:* a value stored into a register variable is computed
   there directly (`add r9,r9,r1`, not `add r0,r9,r1; mov r9,r0`);
-  `x++` on one is a single `add`.
+  `x++` on one is a single `add`; `*p`, `p->f` and `p[c]` with p in a
+  register read through it directly (`ld r0,(r9+8)`), and an operation's
+  result reuses a register variable operand's 16-bit form where it can.
 - *Constants and globals:* every ALU op uses its immediate forms;
   one-bit masks become `bmask`/`bset`/`bclr`; globals are read with one
   `ld rd,(pc+sym)`.
@@ -118,12 +141,29 @@ in `rts`.
   for functions with inline asm, debug or coverage code or labels whose
   address is taken. The loop-end test also uses the `#imm` form. An
   unconditional jump to the next instruction is dropped.
+- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)):
+  after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
+  (nops before it, never run) when one of its tight loops sits badly in
+  the VPU's 32-byte fetch blocks. A tight loop is innermost, at most 32
+  bytes, has no call and no access to a fixed address (hardware polling).
+  It is slow when one of its instructions starts in the block after its
+  head's block, and slower with its head at offset 30. When a function
+  moves, the shift also prefers a loop that ends exactly at a block end.
+  The `.text` of an object is 32-byte aligned only if it has such a loop. The rule and its Pi measurements are in
+  [vc4-decisions.md](vc4-decisions.md).
 - *Idioms* (#16): `-x` is `neg`, `-(x & 1)` is `signext rd,ra,0`,
   `(x << c) >> c` is `bmask`/`signext`, signed byte loads and casts are
   `ldb` + `signext r,7`.
 
-Not supported yet: float, `long long` beyond what the firmware needs,
-struct arguments, VLAs.
+`long long` (rpi-open-firmware #66, the GPU monitor's 64-bit counters
+and divisions): as GCC, an argument is two words, low first, in the next
+two registers with no alignment, split between r5 and the stack when it
+starts in r5; the result is in r0:r1. `+` and `-` work without a carry
+flag (the carry is `R < L1`), `*` uses `mulhd.uu` for the high word,
+division calls libgcc's helpers. Struct copies call `memcpy`, as GCC's
+code does (the firmware has no `memmove`).
+
+Not supported yet: float, struct arguments, VLAs.
 
 ## vc4-asm.c: assembler and inline asm
 
@@ -199,6 +239,8 @@ resim runs about 20 M VC4 instructions per second per core.
 | `fb-sim.sh` (+ `fb-sim-main.c`) | the firmware's frame buffer pattern and `crc32` (B3s of #13), built by TCC and by GCC `-Os`, in resim must print what a host build prints; `BENCH=1` counts instructions |
 | `fat-sim.sh` (+ `fat-sim-main.c`) | the firmware's `fat.c` from TCC reads FAT16 and FAT32 card images in resim; `BENCH=1` counts instructions, `PROF=dir` per function |
 | `bootcode-build.sh` | the firmware's whole `bootcode/` from TCC, sizes against GCC; `LINK=tcc` also links it with TCC and checks `linker.ld`'s limits (12 KB stack, trampoline ≤ 2 KB) on the map |
+| `bs-sim.sh` | rpi-open-firmware's boot screen (`bootcode/bootscreen.c`, #44) built by TCC and by GCC `-Os`, run in resim with the firmware's own harness (`bootcode/tests/bootscreen-sim-main.c`, the rest by GCC): both must print the same panel results; `BENCH=1` counts instructions (most of them the harness's) |
+| `boot-sim.sh` (+ `boot-sim.mmio`) | rpi-open-firmware's bootcode boots in resim, built by GCC and with TCC objects, and must print the same: the monitor build with the GPU monitor's files from TCC (rof #66) runs `v3d`, `v3dpc`, `regs`, `hdmistat`, `bs`, `temp`; the release build, all from TCC, up to its `M1 done` line. resim models no clocks, SDRAM, V3D or HVS: `boot-sim.mmio` fixes the registers the boot needs, other registers toggle 0/~0 so every wait ends, so the outputs are no real chip's, only the same for both compilers |
 | `tests2-diff.sh` | TinyCC's own test programs (tests/tests2) in resim, compiled by this build and by a reference build; outputs must match |
 | `csmith-diff.sh` | random programs from csmith in the integer subset, host gcc against vc4-tcc in resim, checksums must match; one JSON line per run for the KPIs (tinycc#3) |
 | `csmith-reduce.sh` | shrinks a mismatching csmith program with creduce to a small case for an issue |

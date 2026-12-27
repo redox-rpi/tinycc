@@ -257,7 +257,7 @@ static void vc4_asm_alu(TCCState *s1, int op)
     if (ops[1].type == OP_REG) {
         int rs = ops[1].reg;
         if (op == VC4_MOV && rd != rs) {
-            vc4_mov_reg(rd, rs);
+            vc4_mov_reg_asm(rd, rs);
         } else if (VC4_FAST(rd) && VC4_FAST(rs)) {
             vc4_alu16(op, rd, rs);
         } else if (vc4_is_compare(op)) {

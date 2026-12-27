@@ -428,9 +428,6 @@ ST_FUNC int tccgen_compile(TCCState *s1)
     gen_inline_functions(s1);
     check_vstack();
     /* end of translation unit info */
-#if TCC_EH_FRAME
-    tcc_eh_frame_end(s1);
-#endif
     tcc_debug_end(s1);
     tcc_tcov_end(s1);
     return 0;
@@ -2188,6 +2185,30 @@ static void gen_opl(int op)
             gen_op('+');
             gen_op('+');
         } else if (op == '+' || op == '-') {
+#ifdef TCC_TARGET_VC4
+            /* no carry flag on VC4 (as GCC does): R = L1 op L2, then the
+               carry is R < L1 for '+' and the borrow R > L1 for '-' */
+            vswap();
+            gv_dup();
+            vrott(3);
+            /* stack: H1 H2 L1' L2 L1 */
+            vswap();
+            gen_op(op);
+            /* stack: H1 H2 L1' R */
+            gv_dup();
+            vrott(3);
+            vswap();
+            /* stack: H1 H2 R R' L1' */
+            gen_op(op == '+' ? TOK_ULT : TOK_UGT);
+            /* stack: H1 H2 R C */
+            vswap();
+            vrott(4);
+            /* stack: R H1 H2 C */
+            gen_op('+');
+            gen_op(op);
+            lbuild(t);
+            break;
+#endif
             /* XXX: add non carry method too (for MIPS or alpha) */
             if (op == '+')
                 op1 = TOK_ADDC1;
@@ -3026,9 +3047,10 @@ static int combine_types(CType *dest, SValue *op1, SValue *op2, int op)
 
                 if (compatible)
                     pt = composite_array_bounds(&ct, pt1, pt2);
-                else
-                    pt = pointed_type(&type);
-
+                else {
+                    ct = *pointed_type(&type);
+                    pt = &ct;
+                }
                 if (quals & ~type_qualifiers(pt))
                     parse_btype_qualify(pt, quals);
 
@@ -3083,6 +3105,7 @@ ST_FUNC void gen_op(int op)
     int t1, t2, bt1, bt2, t;
     CType type1, combtype;
     int op_class = op;
+    int ptr_unaligned;
 
     if (op == TOK_SHR || op == TOK_SAR || op == TOK_SHL)
         op_class = SHIFT_OP;
@@ -3137,6 +3160,7 @@ op_err:
                 t = t1, t1 = t2, t2 = t;
                 bt2 = bt1;
             }
+            ptr_unaligned = vtop[-1].r & VT_UNALIGNED;
 #if PTR_SIZE == 4
             if (bt2 == VT_LLONG)
                 /* XXX: truncate here because gen_opl can't handle ptr + long long */
@@ -3172,6 +3196,8 @@ op_err:
             type1.t &= ~(VT_ARRAY|VT_VLA);
             /* put again type if gen_opic() swaped operands */
             vtop->type = type1;
+            if (ptr_unaligned)
+                vtop->r |= VT_UNALIGNED;
         }
     } else {
         /* floats can only be used for a few operations */
@@ -3462,6 +3488,10 @@ error:
                 goto done;
             /* ss <= 4 here */
             if (ds <= 4 && !(dbt == (VT_SHORT | VT_UNSIGNED) && sbt == VT_BYTE)) {
+#ifdef TCC_TARGET_VC4
+                if (vc4_widen_regvar())
+                    goto done;
+#endif
                 gv(RC_INT);
                 goto done; /* no 64bit envolved */
             }
@@ -3632,6 +3662,24 @@ static int type_qualifiers(CType *type)
     return type->t & VT_QUAL;
 }
 
+static int test_constant(CType *type)
+{
+    while (type->t & VT_ARRAY)
+        type = pointed_type(type);
+    if ((type->t & VT_CONSTANT)
+        || ((type->t & VT_BTYPE) == VT_STRUCT
+            && type->ref->type.t & VT_CONSTANT /* struct/union has const member */
+            ))
+        return 1;
+    return 0;
+}
+
+static void test_writable(CType *type)
+{
+    if (test_constant(type))
+        tcc_warning("assignment of read-only location");
+}
+
 /* modify type so that its it is a pointer to type. */
 ST_FUNC void mk_pointer(CType *type)
 {
@@ -3661,22 +3709,6 @@ static void cast_error(CType *st, CType *dt)
     type_incompatibility_error(st, dt, "cannot convert '%s' to '%s'");
 }
 
-static int has_const_member(CType *type)
-{
-    Sym *s, *f;
-    if (type->t & VT_ARRAY)
-        return has_const_member(pointed_type(type));
-    if ((type->t & VT_BTYPE) != VT_STRUCT)
-        return 0;
-    s = type->ref;
-    for (f = s->next; f; f = f->next) {
-        if ((type_qualifiers(&f->type) & VT_CONSTANT)
-            || has_const_member(&f->type))
-            return 1;
-    }
-    return 0;
-}
-
 /* verify type compatibility to store vtop in 'dt' type */
 static void verify_assign_cast(CType *dt)
 {
@@ -3686,10 +3718,6 @@ static void verify_assign_cast(CType *dt)
     st = &vtop->type; /* source type */
     dbt = dt->t & VT_BTYPE;
     sbt = st->t & VT_BTYPE;
-    if ((dt->t & VT_CONSTANT)
-        || (dbt == VT_STRUCT && has_const_member(dt))
-        )
-        tcc_warning("assignment of read-only location");
 
     switch(dbt) {
     case VT_VOID:
@@ -3829,7 +3857,13 @@ ST_FUNC void vstore(void)
                 vpush_helper_func(TOK_memmove4);
             else
 #endif
+#ifdef TCC_TARGET_VC4
+            /* memcpy, as GCC calls for struct copies (the firmware has
+               no memmove); a copy onto itself is harmless for it */
+            vpush_helper_func(TOK_memcpy);
+#else
             vpush_helper_func(TOK_memmove);
+#endif
             vrott(4);
             gfunc_call(3);
         }
@@ -3927,7 +3961,7 @@ ST_FUNC void vstore(void)
                 sv.c.i = vtop[-1].c.i;
 		sv.sym = NULL;
                 load(r, &sv);
-                vtop[-1].r = r | VT_LVAL;
+                vtop[-1].r = r | VT_LVAL | (vtop[-1].r & VT_UNALIGNED);
             }
 
             r = vtop->r & VT_VALMASK;
@@ -3955,6 +3989,7 @@ ST_FUNC void vstore(void)
 ST_FUNC void inc(int post, int c)
 {
     test_lvalue();
+    test_writable(&vtop->type);
 #ifdef TCC_TARGET_VC4
     if (vc4_inc_regvar(post, c - TOK_MID))
         return;
@@ -4334,7 +4369,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
         if (a)
             align = a;
 
-        if (type->ref->type.t == VT_UNION) {
+        if (IS_UNION(type->ref->type.t)) {
 	    if (pcc && bit_size >= 0)
 	        size = (bit_size + 7) >> 3;
 	    offset = 0;
@@ -4477,7 +4512,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
         size = type_size(&f->type, &align);
 
         if (bit_pos + bit_size <= size * 8 && f->c + size <= c
-#ifdef TCC_TARGET_ARM
+#if defined(TCC_TARGET_ARM) || defined(TCC_TARGET_RISCV64)
             && !(f->c & (align - 1))
 #endif
             )
@@ -4507,7 +4542,7 @@ static void struct_layout(CType *type, AttributeDef *ad)
         }
 
         if (px + bit_size <= s * 8 && cx + s <= c
-#ifdef TCC_TARGET_ARM
+#if defined(TCC_TARGET_ARM) || defined(TCC_TARGET_RISCV64)
             && !(cx & (align - 1))
 #endif
             ) {
@@ -4577,7 +4612,7 @@ static void struct_decl(CType *type, int u)
         /* struct already defined ? return it */
         s = struct_find(v);
         if (s && (s->sym_scope == local_scope || (tok != '{' && tok != ';'))) {
-            if (u == s->type.t)
+            if (u == (s->type.t & ~VT_CONSTANT))
                 goto do_decl;
             if (u == VT_ENUM && IS_ENUM(s->type.t)) /* XXX: check integral types */
                 goto do_decl;
@@ -4595,7 +4630,7 @@ static void struct_decl(CType *type, int u)
     s = sym_push(v | SYM_STRUCT, &type1, 0, bt ? 0 : -1);
     s->r = 0; /* default alignment is zero as gcc */
 do_decl:
-    type->t = s->type.t;
+    type->t = s->type.t & ~VT_CONSTANT;
     type->ref = s;
 
     if (tok == '{') {
@@ -4779,6 +4814,10 @@ do_decl:
                         *ps = ss;
                         ps = &ss->next;
                     }
+
+                    if (test_constant(&type1))
+                        s->type.t |= VT_CONSTANT; /* struct/union has const member */
+
                     if (tok == ';' || tok == TOK_EOF)
                         break;
                     skip(',');
@@ -5078,6 +5117,8 @@ static int parse_btype(CType *type, AttributeDef *ad, int ignore_label)
         type_found = 1;
     }
 the_end:
+    if ((t & (VT_TLS | VT_TYPEDEF)) == (VT_TLS | VT_TYPEDEF))
+        tcc_error("'_Thread_local' used with 'typedef'");
     if (tcc_state->char_is_unsigned) {
         if ((t & (VT_DEFSIGN|VT_BTYPE)) == VT_BYTE)
             t |= VT_UNSIGNED;
@@ -5335,8 +5376,8 @@ check:
         type->t |= array_qualifiers;
 
         if (vla_array_str) {
-            /* for function args, the top dimension is converted to pointer */
-	    if ((t1 & VT_VLA) && (td & TYPE_NEST))
+            /* Only the outermost array parameter dimension is adjusted away. */
+	    if ((t1 & VT_VLA) && (td & (TYPE_NEST | TYPE_REF)))
 	        s->vla_array_str = vla_array_str;
 	    else
 	        tok_str_free_str(vla_array_str);
@@ -5407,6 +5448,7 @@ static CType *type_decl(CType *type, AttributeDef *ad, int *v, int td)
 	       the syntax is not clear */
 	    parse_attribute(ad);
 	    post = type_decl(type, ad, v, td);
+	    td |= TYPE_REF;
 	    skip(')');
 	} else
 	  goto abstract;
@@ -5435,7 +5477,12 @@ ST_FUNC void indir(void)
             return;
         expect("pointer");
     }
+#ifdef TCC_TARGET_VC4
+    /* *p with p in a register: the register is the address */
+    if ((vtop->r & VT_LVAL) && !vc4_indir_regvar())
+#else
     if (vtop->r & VT_LVAL)
+#endif
         gv(RC_INT);
     vtop->type = *pointed_type(&vtop->type);
     /* Arrays and functions are never lvalues */
@@ -5475,9 +5522,7 @@ static void gfunc_param_typed(Sym *func, Sym *arg)
     } else if (arg == NULL) {
         tcc_error("too many arguments to function");
     } else {
-        type = arg->type;
-        type.t &= ~VT_CONSTANT; /* need to do that to avoid false warning */
-        gen_assign_cast(&type);
+        gen_assign_cast(&arg->type);
     }
 }
 
@@ -5642,11 +5687,10 @@ static void parse_atomic(int atok)
                 tcc_error("pointer target type mismatch in argument %d", arg + 1);
             gen_assign_cast(atom_ptr);
             break;
-        case 'v':
-            gen_assign_cast(atom);
-            break;
         case 'l':
             indir();
+        case 'v':
+            test_writable(atom);
             gen_assign_cast(atom);
             break;
         case 's':
@@ -5869,8 +5913,11 @@ ST_FUNC void unary(void)
             test_lvalue();
         if (vtop->sym)
           vtop->sym->a.addrtaken = 1;
+        /* A VLA expression already holds its base address. */
+        t = vtop->type.t;
         mk_pointer(&vtop->type);
-        gaddrof();
+        if (!(t & VT_VLA))
+            gaddrof();
         break;
     case '!':
         next();
@@ -6285,7 +6332,7 @@ special_math_val:
             inc(1, tok);
             next();
         } else if (tok == '.' || tok == TOK_ARROW) {
-            int qualifiers, cumofs;
+            int qualifiers, cumofs, unaligned, align, type_align;
             /* field */ 
             if (tok == TOK_ARROW) 
                 indir();
@@ -6294,6 +6341,10 @@ special_math_val:
             /* expect pointer on structure */
             next();
 	    s = find_field(&vtop->type, tok, &cumofs);
+            type_size(&vtop->type, &type_align);
+            type_size(&s->type, &align);
+            unaligned = align > 1
+                && (type_align < align || (cumofs & (align - 1)));
             /* add field offset to pointer */
             gaddrof();
             vtop->type = char_pointer_type; /* change type to 'char *' */
@@ -6312,6 +6363,8 @@ special_math_val:
                     vtop->r |= VT_MUSTBOUND;
 #endif
             }
+            if (unaligned)
+                vtop->r |= VT_UNALIGNED;
             next();
         } else if (tok == '[') {
             next();
@@ -6855,6 +6908,7 @@ static void expr_eq(void)
     expr_cond();
     if ((t = tok) == '=' || TOK_ASSIGN(t)) {
         test_lvalue();
+        test_writable(&vtop->type);
         next();
         if (t == '=') {
             expr_eq();
@@ -7224,6 +7278,10 @@ static void prev_scope(struct scope *o, int is_expr)
        do that.  We do have to remove such symbols from the lookup
        tables, though.  sym_pop will do that.  */
 
+#ifdef TCC_TARGET_VC4
+    /* the scope's register variables: their registers are free again */
+    vc4_scope_end(local_stack, o->lstk);
+#endif
     /* pop locally defined symbols */
     sym_pop(&local_stack, o->lstk, is_expr);
     cur_scope = o->prev;
@@ -8185,13 +8243,9 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 {
     int bt;
     void *ptr;
-    CType dtype;
     int size, align;
     Section *sec = p->sec;
     uint64_t val;
-
-    dtype = *type;
-    dtype.t &= ~VT_CONSTANT; /* need to do that to avoid false warning */
 
     size = type_size(type, &align);
     if (type->t & VT_BITFIELD)
@@ -8201,8 +8255,13 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
     if (sec) {
         /* XXX: not portable */
         /* XXX: generate error if incorrect relocation */
-        gen_assign_cast(&dtype);
+        gen_assign_cast(type);
         bt = type->t & VT_BTYPE;
+
+        /* A thread-local address is only known at run time, it cannot be
+           used as a load-time constant (e.g. 'int *p = &tls_var;'). */
+        if ((vtop->r & VT_SYM) && (vtop->sym->type.t & VT_TLS))
+            tcc_error("initializer element is not constant");
 
         if ((vtop->r & VT_SYM)
             && bt != VT_PTR
@@ -8333,7 +8392,7 @@ static void init_putv(init_params *p, CType *type, unsigned long c)
 	}
         vtop--;
     } else {
-        vset(&dtype, VT_LOCAL|VT_LVAL, c);
+        vset(type, VT_LOCAL|VT_LVAL, c);
         vswap();
         vstore();
         vpop();
@@ -8489,7 +8548,7 @@ static void decl_initializer(init_params *p, CType *type, unsigned long c, int f
 		    if (no_oblock && len >= n*size1)
 		        break;
 		} else {
-		    if (s->type.t == VT_UNION)
+		    if (IS_UNION(s->type.t))
 		        f = NULL;
 		    else
 		        f = f->next;
@@ -8757,21 +8816,26 @@ static void decl_initializer_alloc(CType *type, AttributeDef *ad, int r,
                     tcc_warning("rw data: %s", get_tok_str(v, 0));*/
             } else if (tcc_state->nocommon)
                 sec = bss_section;
-        } else if (ad->new_section) {
-            /* XXX: DWIM logic: set section flags according to first usage */
-            if (!is_const) {
-                sec->sh_flags |= SHF_WRITE;
-                if (!has_init)
+        } else {
+            if (type->t & VT_TLS)
+                sec->sh_flags |= SHF_ALLOC | SHF_WRITE | SHF_TLS;
+            if (ad->new_section) {
+                /* XXX: DWIM logic: set section flags according to first usage */
+                if (!is_const) {
+                    sec->sh_flags |= SHF_WRITE;
+                    if (!has_init)
+                        sec->sh_type = SHT_NOBITS;
+                } else if ((type->t & VT_TLS) && !has_init)
                     sec->sh_type = SHT_NOBITS;
-            }
-        } else if (has_init && sec->sh_type == SHT_NOBITS) {
-            sec->sh_type = SHT_PROGBITS;
-            section_realloc(sec, sec->data_offset);
-            if (sym && sym->c) {
-                /* a hack for linux kernels: symbol was already declared
-                   previously without 'has_init' on a new section */
-                addr = elfsym(sym)->st_value;
-                goto do_init;
+            } else if (has_init && sec->sh_type == SHT_NOBITS) {
+                sec->sh_type = SHT_PROGBITS;
+                section_realloc(sec, sec->data_offset);
+                if (sym && sym->c) {
+                    /* a hack for linux kernels: symbol was already declared
+                       previously without 'has_init' on a new section */
+                    addr = elfsym(sym)->st_value;
+                    goto do_init;
+                }
             }
         }
 
@@ -8870,8 +8934,9 @@ static void func_vla_arg_code(Sym *arg)
     int align;
     TokenString *vla_array_tok = NULL;
 
-    if (arg->type.ref)
-        func_vla_arg_code(arg->type.ref);
+    if ((arg->type.t & VT_BTYPE) != VT_PTR)
+        return;
+    func_vla_arg_code(arg->type.ref);
 
     if ((arg->type.t & VT_VLA) && arg->type.ref->vla_array_str) {
 	loc -= type_size(&int_type, &align);
@@ -8900,8 +8965,7 @@ static void func_vla_arg(Sym *sym)
     Sym *arg;
 
     for (arg = sym->type.ref->next; arg; arg = arg->next)
-        if ((arg->type.t & VT_BTYPE) == VT_PTR && (arg->type.ref->type.t & VT_VLA))
-            func_vla_arg_code(arg->type.ref);
+        func_vla_arg_code(arg);
 }
 
 /* set the local stack address for function parameter from gfunc_prolog() */
@@ -8938,9 +9002,10 @@ static void sym_push_params(Sym *ref)
    address may be taken). The best ones go to regvar_ids[]; vc4-gen.c puts
    the 4-byte scalar locals and parameters of those names in r8-r15. The
    body is then compiled from the saved tokens. */
-ST_DATA int regvar_ids[REGVAR_MAX];
+ST_DATA int regvar_ids[REGVAR_NAMES];
 ST_DATA int nb_regvar_ids;
 ST_DATA int regvar_leaf;
+ST_DATA int regvar_asm;
 
 /* a type whose use may need a helper call (memmove for a struct copy,
    long long and floating point helpers) */
@@ -8953,13 +9018,55 @@ static int regvar_type_calls(CType *type)
         || is_float(bt);
 }
 
+/* a token that starts or continues the specifiers of a declaration;
+   *bad: the declared type cannot be in a register (unless a pointer) */
+static int regvar_spec(int t, int prev, int *bad)
+{
+    Sym *s;
+    switch (t) {
+    case TOK_FLOAT: case TOK_DOUBLE: case TOK_STRUCT: case TOK_UNION:
+    case TOK_STATIC: case TOK_EXTERN: case TOK_TYPEDEF:
+    case TOK_VOLATILE1: case TOK_VOLATILE2: case TOK_VOLATILE3:
+        *bad = 1;
+        return 1;
+    case TOK_LONG:
+        if (prev == TOK_LONG)
+            *bad = 1;
+        return 1;
+    case TOK_INT: case TOK_UNSIGNED: case TOK_SIGNED1: case TOK_SIGNED2:
+    case TOK_SIGNED3: case TOK_CONST1: case TOK_CONST2: case TOK_CONST3:
+    case TOK_REGISTER: case TOK_AUTO: case TOK_ENUM: case TOK_VOID:
+    case TOK_CHAR: case TOK_SHORT: case TOK_BOOL:
+        return 1;
+    }
+    if (t >= TOK_UIDENT && (s = sym_find(t)) && (s->type.t & VT_TYPEDEF)) {
+        int bt = s->type.t & VT_BTYPE;
+        if ((s->type.t & (VT_ARRAY | VT_VOLATILE))
+            || (bt != VT_INT && bt != VT_PTR && bt != VT_BYTE
+                && bt != VT_SHORT && bt != VT_BOOL))
+            *bad = 1;
+        return 2;
+    }
+    return 0;
+}
+
 static TokenString *regvar_scan_body(Sym *func)
 {
     TokenString *body = tok_str_alloc();
-    struct { int id, w, out; } *v = NULL;
+    struct { int id, w, out, ok, bad; } *v = NULL;
     int nv = 0, i, j, level = 0, plevel = 0, prev = 0, amp = 0, asm_level = -1;
     int depth = 0, loop_level[16], nloop = 0, hdr = -1, want_body = 0, has_asm = 0;
     int stmt_level[16], nstmt = 0;
+    /* declarations: names declared only as arrays, statics or types that
+       cannot be in a register (struct, union, floating point, ...: not as
+       pointers to them) are left out, so that they do not take the places
+       of names that can be (vc4-gen.c gives the first picked names the
+       registers with 16-bit forms). dst: 1 in a declaration; dbad: its
+       base type cannot; dptr: '*' in this declarator; dexp: the
+       declarator's name is next; dtag: the next name is a struct tag;
+       dname: the name just declared, an array if '[' follows */
+    int dst = 0, dpl = 0, dlv = 0, dbad = 0, dptr = 0, dexp = 0, dtag = 0;
+    int dname = -1, dname_bad = 0, pprev = 0, sp;
     /* ctl[l]: the '(' at paren level l follows if/while/for/switch, so a
        '{' after its ')' is a statement, not a compound literal */
     unsigned char ctl[32], cast[32];
@@ -8977,6 +9084,13 @@ static TokenString *regvar_scan_body(Sym *func)
         if (t == TOK_EOF)
             tcc_error("unexpected end of file");
         tok_str_add_tok(body);
+        if (dname >= 0) {
+            if (t == '[' || dname_bad)
+                v[dname].bad++;
+            else
+                v[dname].ok++;
+            dname = -1;
+        }
         if (want_body && t != '{' && t != ';' && nstmt < 16) {
             /* a loop body without braces ends at the next ';' at this
                level */
@@ -9052,7 +9166,8 @@ static TokenString *regvar_scan_body(Sym *func)
                 ;
             if (i == nv) {
                 v = tcc_realloc(v, (nv + 1) * sizeof *v);
-                v[nv].id = t, v[nv].w = 0, v[nv].out = 0, nv++;
+                v[nv].id = t, v[nv].w = 0, v[nv].out = 0;
+                v[nv].ok = v[nv].bad = 0, nv++;
             }
             v[i].w += depth > 2 ? 64 : 1 << (3 * depth);
             if (amp || asm_level >= 0)
@@ -9061,23 +9176,72 @@ static TokenString *regvar_scan_body(Sym *func)
         } else if (t != '(') {
             amp = 0;
         }
+        /* declarations */
+        if (!dst && (prev == '{' || prev == ';' || prev == '}' || prev == ':'
+                     || (prev == '(' && pprev == TOK_FOR))) {
+            dbad = 0;
+            if (regvar_spec(t, prev, &dbad))
+                dst = 1, dpl = plevel, dlv = level, dptr = 0, dexp = 1,
+                /* a tag after struct/union/enum is no declared name */
+                dtag = t == TOK_STRUCT || t == TOK_UNION || t == TOK_ENUM;
+        } else if (dst) {
+            if (dtag) {
+                dtag = 0;   /* struct/union/enum tag */
+            } else if (level == dlv && plevel <= dpl
+                       && (t == ';' || (t == ')' && plevel < dpl))) {
+                dst = 0;
+            } else if (level == dlv && plevel == dpl && t == ',') {
+                dexp = 1, dptr = 0;
+            } else if (dexp && level == dlv) {
+                if (t == TOK_STRUCT || t == TOK_UNION || t == TOK_ENUM)
+                    dtag = 1;
+                if (t == '*')
+                    dptr = 1;
+                else if ((sp = regvar_spec(t, prev, &dbad)) == 2 && !dptr)
+                    ;   /* a typedef name in the specifiers */
+                else if (!sp && t >= TOK_UIDENT
+                         && !((s = sym_find(t)) && !s->sym_scope)) {
+                    for (i = 0; i < nv && v[i].id != t; i++)
+                        ;
+                    dname = i < nv ? i : -1;
+                    dname_bad = dbad && !dptr;
+                    dexp = 0;
+                }
+            }
+        }
+        pprev = prev;
         prev = t;
         next();
         if (level == 0)
             break;
     }
     tok_str_add(body, TOK_EOF);
+    regvar_asm = has_asm;
     if (has_asm)
         regvar_leaf = 0;
     /* parameters used once count as twice: they arrive in a register,
        and moving them to r8.. costs no more than storing them */
     for (s = func->type.ref->next; s; s = s->next)
         for (i = 0; i < nv; i++)
-            if (v[i].id == (s->v & ~SYM_FIELD) && v[i].w == 1)
-                v[i].w = 2;
-    /* the REGVAR_MAX heaviest, used at least twice; none with inline asm,
-       which may use r8-r15 */
-    while (!has_asm && nb_regvar_ids < REGVAR_MAX) {
+            if (v[i].id == (s->v & ~SYM_FIELD)) {
+                int bt = s->type.t & VT_BTYPE;
+                if (v[i].w == 1)
+                    v[i].w = 2;
+                if ((s->type.t & VT_VOLATILE) || (bt != VT_INT && bt != VT_PTR
+                    && bt != VT_BYTE && bt != VT_SHORT && bt != VT_BOOL))
+                    v[i].bad++;
+                else
+                    v[i].ok++;
+            }
+    /* only names declared (or parameters) as something a register can
+       hold: not members, labels or names declared as arrays, chars, ... */
+    for (i = 0; i < nv; i++)
+        if (!v[i].ok)
+            v[i].out = 1;
+    /* the REGVAR_NAMES heaviest, used at least twice. Inline asm may be
+       there: its operands are in r0-r5 (names used in it are left out
+       above), and r8-r23 it clobbers are saved around it (vc4-asm.c) */
+    while (nb_regvar_ids < REGVAR_NAMES) {
         for (i = 0, j = -1; i < nv; i++)
             if (!v[i].out && v[i].w >= 2 && (j < 0 || v[i].w > v[j].w))
                 j = i;
@@ -9331,6 +9495,9 @@ static int decl(int l)
             type = btype;
 	    ad = adbase;
             type_decl(&type, &ad, &v, l == VT_CMP ? TYPE_DIRECT | TYPE_PARAM : TYPE_DIRECT);
+            if ((type.t & VT_TLS) && (l == VT_LOCAL || l == VT_JMP)
+                && !(type.t & (VT_STATIC | VT_EXTERN)))
+                tcc_error("'_Thread_local' requires 'static' or 'extern'");
             /*ptype("decl", &type, v);*/
             if ((type.t & VT_BTYPE) == VT_FUNC) {
                 if ((type.t & VT_STATIC) && (l != VT_CONST))
@@ -9502,7 +9669,7 @@ static int decl(int l)
                         type.t &= ~VT_EXTERN;
                         if (has_init)
                             next();
-                        else if (l == VT_CONST)
+                        else if (l == VT_CONST && !(type.t & VT_TLS))
                             /* uninitialized global variables may be overridden */
                             type.t |= VT_EXTERN;
                         decl_initializer_alloc(&type, &ad, r, has_init, v, l);

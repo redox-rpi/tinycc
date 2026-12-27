@@ -123,15 +123,26 @@ What the ablation shows:
 
 ## Candidates for vc4-tcc, ranked
 
-Status: points 1–4 are in [PR #21](https://github.com/redox-rpi/tinycc/pull/21)
-(waiting for review; measured there: B4 1.55× → 1.03×, B3s 1.83× → 1.14×,
-B1 1.41× → 1.33× of GCC `-Os` in resim; Pi Test 502: `fl` 1.01×,
-`fb` 1.26–1.45× of GCC). It needs
-[resim#2](https://github.com/redox-rpi/resim/pull/2) (`signext`).
-Point 5 and the leaf part of point 6 (parameters in r0–r3, no saves)
-are in [PR #22](https://github.com/redox-rpi/tinycc/pull/22), stacked on
-#21: B3s 1.14× → 1.04×, B4 1.03× → 1.02×, B1 1.33× → 1.26×; on the Pi
-as pi-tests Test 503. Draft.
+Status: items 1–6 and 15 are in vc4-tcc. Item 7 was tried before and
+after 6 and makes B1 larger at every setting
+([PR #35](https://github.com/redox-rpi/tinycc/pull/35), closed).
+Item 6 as built: up to 16 register variables in r8–r23 (the hottest
+names in r8–r15, where the 16-bit forms and the fused branches reach),
+registers freed at the end of a block and reused, `char`, `short` and
+`_Bool` variables kept extended in their register, values that live
+across a call kept in a free r8+ register instead of the frame, and
+functions with inline asm included. Measured on rpi-open-firmware
+fat-boot (a8bcbe7) and release-0.1 (22bbd72), against GCC 6.2.1 `-Os`:
+
+| | GCC `-Os` | vc4-tcc before item 6 | vc4-tcc |
+|---|---|---|---|
+| B1 text (bytes, `bootcode-funcs.sh`, fat-boot) | 14,526 | 18,906 (1.30×) | 18,010 (1.24×) |
+| B4 instructions | 12.07 M | 12.36 M (1.02×) | 12.31 M (1.02×) |
+| B3s instructions | 88.73 M | 92.66 M (1.04×) | 92.66 M (1.04×) |
+
+Frame loads and stores in B1 went from about 350 to about 170 (GCC 132).
+B3s does not move: its time is the CRC loop and two calls per pixel,
+which registers do not change.
 
 The estimated gain is for vc4-tcc today, from the counts above. Effort
 assumes TinyCC's one-pass design: patterns on the instructions just
@@ -145,7 +156,7 @@ first is large.
 | 3 | **Idioms:** `-(x & 1)` → `signext rd,ra,0`; `(uint16_t)x`/`(uint8_t)x` → `bmask rd,ra,16/8` | combine | −0.2 KB | – | **−25.7 M (−16 %)** | small (patterns) | more idioms from the GCC disassembly |
 | 4 | **Fused compare-and-branch everywhere** (`cmp`+`b<cc>` → `b<cc> ra,rb/#imm,target` when it reaches) | combine | **−1.5 to −2.2 KB (−4 %)** | small | −3 to −5 M | small (as the loop fusion, for all branches) | 734 places |
 | 5 | **Frame elision:** no `r7`/`sp` set-up in functions that do not use their frame | `-fomit-frame-pointer`, shrink-wrapping | **−1.3 KB (−3 %)** | small | −2 M | small to medium (the prologue is emitted before the body; patch or move it, as `stm` is widened today) | 79 functions; fewer instructions per call |
-| 6 | **More registers for variables:** parameters used once stay in their argument register; leaf functions also use r0–r5; more than 8 (r16–r23) | IRA/LRA | **−1.5 KB** | −0.2 M | −5 M | medium | 813 frame accesses against GCC's 132 |
+| 6 | **More registers for variables:** parameters used once stay in their argument register; leaf functions also use r0–r5; more than 8 (r16–r23) | IRA/LRA | **−1.5 KB** (measured: −0.9 KB) | −0.2 M (measured: −0.05 M) | −5 M (measured: 0) | medium | done; see the status above |
 | 7 | **Inlining** of small and once-called static functions (`le16`, `pattern_rgb`, …), by replaying their tokens at the call (the register-variable scan already records a function body's tokens) | `-finline-small-functions`, `-finline-functions-called-once` | ±0 (calls go, bodies are copied) | −0.3 M | −10 to −15 M (−8 %) | large | GCC inlines 71 functions here |
 | 8 | **Induction variables beyond #1:** `while (n--)` against an end pointer; pointers and index merged; `y * pitch` as an addition | `ivopts`, strength reduction | small | small | −3 M | large in general; the common shapes as patterns are medium | #1 covers the big case |
 | 9 | **Loop-invariant code motion** (e.g. `v.spc`, `x * 8 / w` parts) | `tree-loop-im`, `move-loop-invariants` | small | small once #1 is in (GCC needs it to reach its 3-instruction copy loop; vc4-tcc gets there by the post-increment) | −1 % | large (needs the whole loop) | needs an IR |
@@ -154,6 +165,7 @@ first is large.
 | 12 | **Conditional execution** instead of short branches (VC4 32-bit ALU forms take a condition) | `if-conversion` | −0.1 KB | – | – | medium | worth little to GCC here |
 | 13 | **Merging equal code tails** (the same epilogue or error path in several branches becomes one) | `crossjumping` | **−1 KB** | – | – | medium (on the emitted code, before the function's end is written) | the largest single size pass in GCC |
 | 14 | **Complete unrolling of short constant loops** (`for (k = 0; k < 8; k++)` with a small body), by replaying the body's tokens (loop rotation already replays tokens) | `-O3` complete peeling (`cunroll`) | +0.1 KB | – | **−25 M more after #2 and #3: B3s below GCC `-Os`** | medium | goes beyond GCC `-Os`: GCC does this only at `-O3` |
+| 15 | **Loop placement:** tight loops placed in the VPU's 32-byte fetch blocks ([#40](https://github.com/redox-rpi/tinycc/issues/40)) | `-falign-loops` (GCC aligns loop heads to 32 bytes, not to the loop end) | +0.2 KB | – | – (resim does not model fetch) | small | done (rule TG); on the Pi up to −11 % for `fb` (crc32), −16 % for `memset` against a bad placement |
 
 Taken together:
 - **Items 1 to 5** are all small. They would bring vc4-tcc to about:
@@ -197,10 +209,19 @@ Broadcom's closed `bootcode.bin` and `start.elf` were not used for this
 page. Any study of them stays internal: notes on behaviour only, no code,
 nothing published (same rule as rpi-open-firmware's README).
 
-## Next steps
+## Where it stands
 
-1. Items 1–4 as one PR, with B1, B4 and B3s before and after.
-2. Add B3s to `tests/vc4` (as `fat-sim.sh BENCH=1`), so the CI and the nightly can report it.
-3. Item 5, then 6.
-4. A vector `memcpy`/`memset` for the firmware: this needs the firmware session's agreement.
-5. Decide on inlining (7) and on an IR, from the numbers after 1–6.
+After items 1–6 and 15, B1 is 18,158 bytes against GCC's 14,526 (1.25×). B4 is 1.02× GCC and B3s 1.04×.
+
+What else was measured on vc4-tcc's own output, with the most each could save in B1:
+- **Inlining (item 7):** B1 grows by 430 bytes at the smallest useful setting. B3s gains 2 %, but only at +2.3 KB.
+- **Merging equal code tails (item 13):** about 24 bytes. GCC's 1 KB comes from code shapes that vc4-tcc does not produce.
+- **Constants and addresses loaded again:** about 80 bytes. Hardware addresses close to each other are not shared by GCC either.
+- **The same value loaded twice:** about 50 bytes.
+
+The rest of the gap is spread over the whole code:
+- register copies around calls and assignments;
+- 32-bit constant moves;
+- calls GCC inlines.
+
+Closing it needs a register allocator over a whole function, on an intermediate representation, which TinyCC's one-pass design does not have.

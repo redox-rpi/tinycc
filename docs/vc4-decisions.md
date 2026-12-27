@@ -44,6 +44,7 @@ and speed against GCC; the targets are in #13.
 | Objects | ELF `EM_VIDEOCORE3` (137) with RELA relocations and the relocation numbers of the vc4 binutils, so TCC and GCC objects link together with either linker. |
 | ABI | As GCC's VC4 port, so code from both compilers calls each other: arguments in r0–r5 and then the stack (also for variadic functions), result in r0 (r0:r1), structs returned through a hidden pointer in r0, r6–r23 saved by the callee, `sp` r25, `lr` r26. |
 | Tests | Every instruction form against the GNU assembler and disassembler; programs in a simulator (resim) against host gcc; the firmware's own code (FAT, whole bootcode) in the simulator and on the Pi; weekly csmith programs. |
+| Code placement | vc4-tcc places tight loops (innermost, at most 32 bytes, no call, no access to a fixed address) in the VPU's 32-byte fetch blocks by shifting a function by 2–30 bytes only when one of its tight loops is slow where it is: an instruction that starts in the block after the head's block, or a head at offset 30. A function that moves also gets a loop end at a block end where it can ([#41](https://github.com/redox-rpi/tinycc/pull/41), rule TG in [#47](https://github.com/redox-rpi/tinycc/pull/47), research in [#40](https://github.com/redox-rpi/tinycc/issues/40)). On the Pi the same machine code can differ in speed by more than 10 % depending only on its placement; resim counts instructions and does not show it. Only objects with such a loop get 32-byte alignment (+0.2 KB on the release-0.1 bootcode). Speed comparisons on the Pi between builds that differ in size need a placement check (the same objects shifted by a few bytes). |
 
 ## Licence
 
@@ -99,6 +100,14 @@ About the simulator:
 - `stm r6-r7,lr` puts lr at the top in resim (the order is not
   documented). Normal functions only pair `stm` with `ldm`, so the order
   does not matter; variadic functions save r6, r7 and lr one by one.
+
+About code placement (pi-tests Tests 1204–1215, 1354, 1355, details in [#40](https://github.com/redox-rpi/tinycc/issues/40)):
+- vc4-tcc with register allocation ([#38](https://github.com/redox-rpi/tinycc/pull/38)) ran `fb` 13 % and `fl` 2 % slower than main on the Pi 3B+, with the same instruction counts in resim. The hot code was the same instruction for instruction; only its addresses differed. Shifted by 12 bytes, the same build equals main.
+- Almost all of it is `crc32`'s 22-byte inner loop. Moving only that function reproduces the whole spread in `fb` 1080p: 3.11 s when the loop ends exactly at a block end, 3.16–3.21 s with its head at 0x02–0x0e, 3.31 s at 0x12–0x1a, 3.51 s at 0x1e. `fl` shows the same steps more weakly.
+- `memset`'s 16-byte loop is 19 % slower with its head at 0x1e and equal elsewhere. `memcpy` is bound by memory and does not change with placement. Moving the pixel code of `fb` changes it by at most 0.05 s.
+- Rules tried: keeping heads off block boundaries, or loop instructions from straddling one, was not enough; "head in the first half" for all innermost loops cost 964 bytes. Rule TE (only tight loops, always aiming at a block end) cost 528 bytes and was never slower than the best measured layout.
+- Test 1354 timed single loops of 6–30 bytes, `crc32` and `memset` at all 16 offsets of a block, from L2 like the bootcode. A short loop loses a cycle per iteration when one of its instructions starts in the next block, and two with its head at 0x1e. Straddling a boundary alone costs nothing. A 30-byte loop is flat. Ending at a block end gains another 1–2 % in `crc32`.
+- Rule TG moves only functions with such a slow loop and then prefers a block-end placement. On the release-0.1 bootcode it costs 192 bytes instead of TE's 352. In Test 1355 it equals TE in `fl`, `fb`, `memset` and `memcpy`; without a rule, `fl` is 0.07 s and `fb` 1080p 0.15 s slower.
 
 About speed: TinyCC emits code while it parses and has no optimiser. Most
 of the gap to GCC came from every variable living in the frame and three

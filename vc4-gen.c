@@ -14,10 +14,10 @@
  */
 #ifdef TARGET_DEFS_ONLY
 
-/* r0-r5 are allocated; r6-r15 have no class: r8-r15 can stand on the
+/* r0-r5 are allocated; r6-r23 have no class: r8-r23 can stand on the
    value stack as the old value of a pointer register variable after p++
    (see vc4_inc_regvar) */
-#define NB_REGS 16
+#define NB_REGS 24
 
 #define RC_INT     (1 << 0)
 #define RC_FLOAT   (1 << 1)        /* no float registers (yet) */
@@ -52,6 +52,10 @@
 #define USING_GLOBALS
 #include "tcc.h"
 
+static void o16(unsigned h);
+#define VC4_EMIT16(h) o16(h)
+#include "vc4-enc.h"
+
 ST_DATA const char * const target_machine_defs =
     "__vc4__\0"
     "__VC4__\0"
@@ -65,7 +69,8 @@ ST_DATA int reg_classes[NB_REGS] = {
     RC_INT | RC_R(4),
     RC_INT | RC_R(5),
     0, /* r6: scratch */
-    0, 0, 0, 0, 0, 0, 0, 0, 0 /* r7 (frame), r8-r15 (register variables) */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, /* r7 (frame), r8-r15 (register variables) */
+    0, 0, 0, 0, 0, 0, 0, 0     /* r16-r23 (register variables, 32-bit forms only) */
 };
 
 #define FP 7
@@ -89,7 +94,24 @@ enum { BR_B32 = 1, BR_B16, BR_CREG, BR_CIMM, BR_DEL };
 typedef struct { int pos, kind, cmp, ra, rb, imm, cc, tgt, st; } VC4Br;
 static VC4Br *brs;
 static int nb_brs, max_brs, fn_start, fn_reloc, fn_asm;
+static Sym *fn_sym;   /* the function being compiled (vc4_align_loops) */
+/* code positions of accesses to fixed addresses (hardware registers) in
+   the current function: a loop with one waits for the hardware, and its
+   placement does not matter (vc4_align_loops) */
+static int *hwp, nb_hwp, max_hwp;
+
+static void vc4_hw_mark(void)
+{
+    if (nocode_wanted)
+        return;
+    if (nb_hwp == max_hwp) {
+        max_hwp = max_hwp ? 2 * max_hwp : 32;
+        hwp = tcc_realloc(hwp, max_hwp * sizeof *hwp);
+    }
+    hwp[nb_hwp++] = ind;
+}
 static int fp_used;   /* r7 (the frame) read since the prologue */
+static int func_regsave;   /* variadic: r0-r5, r6, r7, lr saved one by one */
 static int r6_used;   /* r6 (scratch, callee-saved) written */
 
 /* Leaf functions (no call, see regvar_leaf): the first VC4_LEAF_ARGS
@@ -101,8 +123,19 @@ static int r6_used;   /* r6 (scratch, callee-saved) written */
 #define VC4_LEAF_ARGS 4
 static int fn_leaf, argrv_off[VC4_LEAF_ARGS], argrv_reg[VC4_LEAF_ARGS], nb_argrv;
 
+/* Stack arguments lie above the registers the prologue saves, whose
+   number gfunc_epilog fixes (r8.. for the register variables). The
+   prologue copies each word with a 32-bit "ld rd,(r7+off)" into a frame
+   slot or a register variable; the epilog patches off once it knows. */
+#define SARG_MAX 32
+static int sarg_pos[SARG_MAX], sarg_off[SARG_MAX], sarg_rd[SARG_MAX], nb_sarg;
+static int argrv_sz[VC4_LEAF_ARGS];
+
 /* a pending p++ on the pointer register variable rv (vc4_inc_regvar) */
 static struct { int rv, d, on; } pinc;
+/* the last "mov r,rv; add rv,#d" of an x++ on a register variable: if the
+   old value r is dropped (as in "n++;"), the mov goes */
+static struct { int pos, add, end, r; unsigned char b[16]; } pi = { -1, -1, -1 };
 static void vc4_inc_flush_sv(SValue *extra);
 
 static void vc4_br_add(int pos, int kind, int fuse)
@@ -121,18 +154,64 @@ static void vc4_br_add(int pos, int kind, int fuse)
 }
 
 /* Register variables: locals and parameters whose names tccgen.c's scan
-   picked (regvar_ids) live in r8-r15 (callee-saved, saved with r6 and r7) instead of their
-   frame slot; regvar_off[i] is the slot (offset) held in r8 + i. Only
-   4-byte scalars, and none in variadic functions or functions with stack arguments. */
-static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind, regvar_off_func;
+   picked (regvar_ids) live in r8-r23 (callee-saved, saved with r6 and r7)
+   instead of their frame slot; regvar_off[i] is the slot (offset) held in
+   r8 + i, or REGVAR_FREE. A local's register is free again when its scope
+   ends (frame slots are never reused, so a slot names one variable);
+   nb_regvar is one more than the highest register used, for the push.
+   Only 4-byte scalars, and none in variadic functions or functions with
+   stack arguments. */
+#define REGVAR_FREE 1   /* no frame slot is at a positive offset */
+#define REGVAR_TEMP 3   /* a value kept across a call (vc4_save_regs) */
+static int regvar_off[REGVAR_MAX], nb_regvar, regpush_ind;
+/* the load size code (vc4_accsz) of each register variable's type: a
+   char, short or _Bool variable's register always holds its value zero
+   or sign extended, as a load from memory gives it */
+static int regvar_sz[REGVAR_MAX];
+
+/* a free register variable index, or -1. r8-r15 have the 16-bit forms
+   and the fused compare-and-branch, so they go to the names the scan
+   weighted highest (regvar_ids[] is sorted, the first REGVAR_LOW are
+   "hot"); the others take r16-r23 first. */
+#ifndef REGVAR_LOW
+#define REGVAR_LOW 8
+#endif
+static int vc4_held(int r);
+
+static int vc4_regvar_free_from(int i)
+{
+    for (; i < REGVAR_MAX; i++)
+        if (i >= nb_regvar || regvar_off[i] == REGVAR_FREE
+            || (regvar_off[i] == REGVAR_TEMP && !vc4_held(8 + i)))
+            return i;
+    return -1;
+}
+
+static int vc4_regvar_rank(int v)
+{
+    int i;
+    v &= ~SYM_FIELD;
+    for (i = 0; i < nb_regvar_ids && regvar_ids[i] != v; i++)
+        ;
+    return i;
+}
+
+static int vc4_regvar_free(int v)
+{
+    int i = -1;
+    if (vc4_regvar_rank(v) >= REGVAR_LOW)
+        i = vc4_regvar_free_from(REGVAR_LOW);
+    return i >= 0 ? i : vc4_regvar_free_from(0);
+}
 
 static int vc4_regvar_name(int v, CType *type)
 {
     int i, bt = type->t & VT_BTYPE;
-    if (func_var || regvar_off_func)
+    if (func_var)
         return 0;
     if ((type->t & (VT_VOLATILE | VT_ARRAY | VT_VLA))
-        || (bt != VT_INT && bt != VT_PTR))
+        || (bt != VT_INT && bt != VT_PTR && bt != VT_BYTE && bt != VT_SHORT
+            && bt != VT_BOOL))
         return 0;
     v &= ~SYM_FIELD;
     for (i = 0; i < nb_regvar_ids; i++)
@@ -143,7 +222,21 @@ static int vc4_regvar_name(int v, CType *type)
 
 static int vc4_regvar_wanted(int v, CType *type)
 {
-    return nb_regvar < REGVAR_MAX && vc4_regvar_name(v, type);
+    return vc4_regvar_free(v) >= 0 && vc4_regvar_name(v, type);
+}
+
+static int vc4_accsz(CType *type, int is_store);
+
+/* take a free register variable for slot fc of name v and type type;
+   returns its register */
+static int vc4_regvar_take(int v, int fc, CType *type)
+{
+    int i = vc4_regvar_free(v);
+    while (nb_regvar <= i)
+        regvar_off[nb_regvar++] = REGVAR_FREE;
+    regvar_off[i] = fc;
+    regvar_sz[i] = vc4_accsz(type, 0);
+    return 8 + i;
 }
 
 /* a free one of r0-r3 for a local of a leaf function, or -1: not held by
@@ -167,6 +260,16 @@ static int vc4_leaf_reg(void)
             return r;
     }
     return -1;
+}
+
+/* register r is held by an entry of the value stack */
+static int vc4_held(int r)
+{
+    SValue *p;
+    for (p = vc4_vstack(); p <= vtop; p++)
+        if ((p->r & VT_VALMASK) == r || p->r2 == r)
+            return 1;
+    return 0;
 }
 
 /* an allocatable register other than busy that nothing on the value stack
@@ -195,11 +298,50 @@ ST_FUNC void vc4_local_var(Sym *sym)
     /* in a leaf, r0-r3 first: then often nothing needs saving */
     if ((r = vc4_leaf_reg()) >= 0) {
         argrv_off[nb_argrv] = sym->c;
+        argrv_sz[nb_argrv] = vc4_accsz(&sym->type, 0);
         argrv_reg[nb_argrv++] = r;
         reg_classes[r] &= ~RC_INT;
     } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-        regvar_off[nb_regvar++] = sym->c;
+        vc4_regvar_take(sym->v, sym->c, &sym->type);
     }
+}
+
+/* the end of a scope: the registers of its locals (syms from top down to
+   bottom) are free, unless the value stack still refers to the variable
+   (the result of a statement expression) */
+ST_FUNC void vc4_scope_end(Sym *top, Sym *bottom)
+{
+    Sym *s;
+    SValue *p;
+    int i;
+
+    vc4_inc_flush_sv(NULL);   /* a pending p++ writes the register */
+    for (s = top; s && s != bottom; s = s->prev) {
+        if ((s->r & VT_VALMASK) != VT_LOCAL || s->c >= 0)
+            continue;
+        for (i = 0; i < nb_regvar && regvar_off[i] != s->c; i++)
+            ;
+        if (i == nb_regvar)
+            continue;
+        for (p = vc4_vstack(); p <= vtop; p++)
+            if ((p->r & VT_VALMASK) == VT_LOCAL && p->c.i == s->c)
+                break;
+        if (p > vtop)
+            regvar_off[i] = REGVAR_FREE;
+    }
+}
+
+/* the load size code of the register variable in slot fc */
+static int vc4_slot_sz(int fc)
+{
+    int i;
+    for (i = 0; i < nb_argrv; i++)
+        if (argrv_off[i] == fc)
+            return argrv_sz[i];
+    for (i = 0; i < nb_regvar; i++)
+        if (regvar_off[i] == fc)
+            return regvar_sz[i];
+    return VC4_LD;
 }
 
 static int vc4_slot_reg(int fc)
@@ -219,12 +361,64 @@ static int vc4_regvar_of(SValue *sv)
 {
     int bt = sv->type.t & VT_BTYPE;
     int r;
-    if (sv->r != (VT_LOCAL | VT_LVAL) || !(bt == VT_INT || bt == VT_PTR))
+    if (sv->r != (VT_LOCAL | VT_LVAL)
+        || !(bt == VT_INT || bt == VT_PTR || bt == VT_BYTE || bt == VT_SHORT
+             || bt == VT_BOOL))
         return -1;
     r = vc4_slot_reg(sv->c.i);
+    /* read as its own type (not through a cast lvalue such as
+       (uint8_t)v): the register is the value */
+    if (r >= 0 && vc4_accsz(&sv->type, 0) != vc4_slot_sz(sv->c.i))
+        return -1;
     if (r >= 0 && pinc.on && r == pinc.rv)
         vc4_inc_flush_sv(NULL);   /* p is read: p++ first */
     return r;
+}
+
+/* an operand that is a register used as it is: a register variable, or
+   a value in r8-r23 (kept across a call, or a pointer's old value) */
+static int vc4_opreg(SValue *sv)
+{
+    int r = vc4_regvar_of(sv), bt = sv->type.t & VT_BTYPE;
+    if (r >= 0)
+        return r;
+    r = sv->r & VT_VALMASK;
+    if (!(sv->r & (VT_LVAL | VT_SYM)) && r >= 8 && r < 8 + REGVAR_MAX
+        && sv->r2 >= VT_CONST && bt != VT_LLONG && !is_float(bt))
+        return r;
+    return -1;
+}
+
+/* a widening cast of a char, short or _Bool register variable (as for
+   the integer promotions): its register already holds the value
+   extended, so it is the cast's value, with no copy (as for
+   vc4_indir_regvar, the variable is not written before the value is
+   used) */
+ST_FUNC int vc4_widen_regvar(void)
+{
+    int r = vc4_regvar_of(vtop);
+    if (r < 0 || nocode_wanted)
+        return 0;
+    vtop->r = r;
+    vtop->r2 = VT_CONST;
+    vtop->c.i = 0;
+    vtop->sym = NULL;
+    return 1;
+}
+
+/* indir() of a register variable p: *p is an lvalue in p's register,
+   with no copy (p is not written before the lvalue is used: that would
+   be an unsequenced access in C) */
+ST_FUNC int vc4_indir_regvar(void)
+{
+    int r = vc4_regvar_of(vtop);
+    if (r < 0 || nocode_wanted)
+        return 0;
+    vtop->r = r;
+    vtop->r2 = VT_CONST;
+    vtop->c.i = 0;
+    vtop->sym = NULL;
+    return 1;
 }
 
 static void o16(unsigned h)
@@ -243,19 +437,41 @@ ST_FUNC void o(unsigned int c)
     o16(c);
 }
 
-#define VC4_EMIT16(h) o16(h)
-#include "vc4-enc.h"
 
 /* ---- small helpers that pick the shortest form ---- */
+
+/* the last "mov rd,rs" emitted: a "mov rs,rd" right after it (no label
+   between, its bytes still there) is dropped */
+static struct { int pos, end, rd, rs; unsigned char b[4]; } lm = { -1, -1 };
+
+/* "mov rd,rs" as written (the assembler): always emitted */
+static void vc4_mov_reg_asm(int rd, int rs)
+{
+    if (VC4_FAST(rd) && VC4_FAST(rs))
+        vc4_alu16(VC4_MOV, rd, rs);
+    else
+        vc4_alu32(VC4_MOV, VC4_AL, rd, 0, rs);
+}
 
 static void vc4_mov_reg(int rd, int rs)
 {
     if (rd == rs)
         return;
+    if (lm.end == ind && lm.rd == rs && lm.rs == rd && vc4_label_ind != ind
+        && !nocode_wanted
+        && !memcmp(cur_text_section->data + lm.pos, lm.b, lm.end - lm.pos))
+        return;
+    lm.pos = ind;
     if (VC4_FAST(rd) && VC4_FAST(rs))
         vc4_alu16(VC4_MOV, rd, rs);
     else
         vc4_alu32(VC4_MOV, VC4_AL, rd, 0, rs);
+    if (nocode_wanted) {
+        lm.end = -1;
+        return;
+    }
+    lm.end = ind, lm.rd = rd, lm.rs = rs;
+    memcpy(lm.b, cur_text_section->data + lm.pos, ind - lm.pos);
 }
 
 static void vc4_mov_imm(int rd, int32_t v)
@@ -266,6 +482,23 @@ static void vc4_mov_imm(int rd, int32_t v)
         vc4_alu32i16(VC4_MOV, rd, v);
     else
         vc4_mov48(rd, v);
+}
+
+/* rd = rs zero or sign extended for load size code sz (rd == rs: in place) */
+static void vc4_norm(int rd, int rs, int sz)
+{
+    int op, n;
+    switch (sz) {
+    case VC4_LDB: op = VC4_BMASK, n = 8; break;
+    case VC4_LDSB: op = VC4_SIGNEXT, n = 7; break;
+    case VC4_LDH: op = VC4_BMASK, n = 16; break;
+    case VC4_LDSH: op = VC4_SIGNEXT, n = 15; break;
+    default: vc4_mov_reg(rd, rs); return;
+    }
+    if (rd == rs && VC4_FAST(rd))
+        vc4_alu16i(op, rd, n);
+    else
+        vc4_alu32i(op, VC4_AL, rd, rs, n);
 }
 
 /* rd = ra + v */
@@ -342,7 +575,9 @@ static int vc4_accsz(CType *type, int is_store)
     int bt = type->t & VT_BTYPE;
     int uns = (type->t & VT_UNSIGNED) || bt == VT_BOOL;
 
-    if (bt == VT_PTR || bt == VT_FUNC)
+    /* a long long moves one word at a time: tccgen.c spills and loads
+       its register pair with two accesses of its type (as on ARM) */
+    if (bt == VT_PTR || bt == VT_FUNC || bt == VT_LLONG)
         size = 4;
     switch (size) {
     case 1: return is_store ? VC4_STB : uns ? VC4_LDB : VC4_LDSB;
@@ -461,7 +696,9 @@ ST_FUNC void gen_fill_nops(int bytes)
    "op rV,..": the last instruction that computed a fresh register is
    remembered here, and store() emits it again with rV as target. */
 
-enum { LA_ALU = 1, LA_ALUI, LA_ADD48, LA_MOVI, LA_MOV };
+/* LA_LD: a load, size code in b; LA_SYM: "mov rd,#sym" (a relocation
+   at pos, so it is patched in place) */
+enum { LA_ALU = 1, LA_ALUI, LA_ADD48, LA_MOVI, LA_MOV, LA_LD, LA_SYM };
 static struct { int pos, end, rd, kind, op, a, b; int32_t c; } la = { -1, -1 };
 
 static void la_set(int pos, int rd, int kind, int op, int a, int b, int32_t c)
@@ -485,6 +722,11 @@ static int la_retarget(int r, int rv)
     case LA_ADD48: vc4_add48(rv, la.a, la.c); break;
     case LA_MOVI: vc4_mov_imm(rv, la.c); break;
     case LA_MOV: vc4_mov_reg(rv, la.a); break;
+    case LA_LD: vc4_ldst(la.b, rv, la.a, la.c); break;
+    case LA_SYM:
+        write16le(cur_text_section->data + la.pos, 0xe800 | rv);
+        ind = la.end;
+        break;
     }
     la.end = -1;
     return 1;
@@ -617,6 +859,20 @@ ST_FUNC void vc4_inc_flush(void)
 /* vpop: a dropped p++ (as in "p++;") still increments p */
 ST_FUNC void vc4_vpop(void)
 {
+    if (pi.end == ind && !nocode_wanted && vtop->r == pi.r
+        && vtop->r2 >= VT_CONST && vc4_label_ind != ind
+        && !memcmp(cur_text_section->data + pi.pos, pi.b, pi.end - pi.pos)) {
+        /* "n++;": only the add */
+        int n = pi.end - pi.add;
+        memmove(cur_text_section->data + pi.pos,
+                cur_text_section->data + pi.add, n);
+        ind = pi.pos + n;
+        if (li.end == pi.end)
+            li.pos = pi.pos, li.end = ind;
+        la.end = lm.end = pi.end = -1;
+        vtop->r = VT_CONST;
+        return;
+    }
     if (pinc.on && !nocode_wanted
         && ((vtop->r & VT_VALMASK) == pinc.rv || vtop->r2 == pinc.rv)) {
         vtop->r = vtop->r2 = VT_CONST;
@@ -652,6 +908,9 @@ ST_FUNC void load(int r, SValue *sv)
 {
     int fr = sv->r, v = fr & VT_VALMASK, fc = sv->c.i;
 
+    if ((fr & VT_LVAL) && v == VT_CONST && !(fr & VT_SYM))
+        vc4_hw_mark();
+
     if (pinc.on && !nocode_wanted) {
         if (v == pinc.rv && (fr & VT_LVAL) && vc4_on_vstack(sv)
             && !vc4_inc_refs(sv)) {
@@ -686,10 +945,11 @@ ST_FUNC void load(int r, SValue *sv)
         {
             int pos = ind;
             vc4_mov_reg(r, rr);
-            if (sz == VC4_LD)
+            if (sz == VC4_LD || sz == vc4_slot_sz(fc))
                 la_set(pos, r, LA_MOV, VC4_MOV, rr, 0, 0);
         }
-        sh = (sz == VC4_LDB || sz == VC4_LDSB) ? 8
+        sh = sz == vc4_slot_sz(fc) ? 0   /* the register holds it so */
+           : (sz == VC4_LDB || sz == VC4_LDSB) ? 8
            : (sz == VC4_LDH || sz == VC4_LDSH) ? 16 : 0;
         if (sh) {
             if (sz == VC4_LDSB || sz == VC4_LDSH)
@@ -725,6 +985,21 @@ ST_FUNC void load(int r, SValue *sv)
             vc4_mov_imm(r, fc);
         } else if (v < VT_CONST) {
             base = v;
+            /* "add rB,ra,#c; ld rd,(rB)" -> "ld rd,(ra+c)" when rB is
+               used nowhere else (p->field, p[3]) */
+            if (sv == vtop && la.end == ind && la.rd == v && la.op == VC4_ADD
+                && (la.kind == LA_ALUI || la.kind == LA_ADD48)
+                && vc4_label_ind != ind && !nocode_wanted) {
+                SValue *p;
+                for (p = vc4_vstack(); p < vtop; p++)
+                    if ((p->r & VT_VALMASK) == v || p->r2 == v)
+                        break;
+                if (p == vtop) {
+                    ind = la.pos;
+                    la.end = lm.end = -1;
+                    base = la.a, off = la.c;
+                }
+            }
             /* "add rB,ra,rb; ldb rd,(rB)" -> "ldb rd,(ra+rb)" when rB
                is used nowhere else */
             if ((sz == VC4_LDB || sz == VC4_LDSB) && sv == vtop
@@ -753,13 +1028,17 @@ ST_FUNC void load(int r, SValue *sv)
             vc4_ldst(VC4_LDB, r, base, off);
             vc4_alu16i(VC4_SIGNEXT, r, 7);
         } else {
+            int pos = ind;
             vc4_ldst(sz, r, base, off);
+            la_set(pos, r, LA_LD, VC4_MOV, base, sz, off);
         }
     } else if (v == VT_CONST) {
         if (is_float(sv->type.t))
             tcc_error("VC4: floating point not supported yet");
         if (fr & VT_SYM) {
+            int pos = ind;
             vc4_sym_addr(r, sv->sym, fc);
+            la_set(pos, r, LA_SYM, VC4_MOV, 0, 0, 0);
         } else {
             int pos = ind;
             vc4_mov_imm(r, fc);
@@ -794,6 +1073,8 @@ ST_FUNC void store(int r, SValue *sv)
     if ((sv->type.t & VT_BTYPE) == VT_STRUCT)
         tcc_error("VC4: struct store");
     sz = vc4_accsz(&sv->type, 1);
+    if ((sv->r & VT_LVAL) && fr == VT_CONST && !(sv->r & VT_SYM))
+        vc4_hw_mark();
     if (pinc.on && !nocode_wanted) {
         if (fr == pinc.rv && (sv->r & VT_LVAL) && r != pinc.rv
             && vc4_sz_bytes(sz) == pinc.d && vc4_on_vstack(sv)
@@ -810,13 +1091,44 @@ ST_FUNC void store(int r, SValue *sv)
         }
     }
     if ((fr == VT_LOCAL || fr == VT_LLOCAL) && vc4_slot_reg(fc) >= 0) {
-        int rv = vc4_slot_reg(fc);
-        if (fr == VT_LLOCAL || sz != VC4_ST) {
+        int rv = vc4_slot_reg(fc), dsz = vc4_slot_sz(fc);
+        if (fr == VT_LLOCAL || vc4_accsz(&sv->type, 0) != dsz) {
             /* a compound literal in typeof or sizeof gets size 0 and may
                sit on a register variable's slot; no code is made */
             if (nocode_wanted)
                 return;
             tcc_error("VC4: internal: register variable used as memory");
+        }
+        if (dsz != VC4_LD) {
+            /* char, short, _Bool: kept extended. A constant is stored
+               extended at once */
+            /* (a cast to the variable's type may still be pending:
+               VT_MUSTCAST; the extension below is that cast) */
+            if (sv == vtop - 1 && vtop->r == r && la.kind == LA_LD
+                && la.b == dsz && la_retarget(r, rv)) {
+                ;   /* loaded straight into the variable */
+            } else if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r && la.end == ind
+                && la.rd == r && la.kind == LA_MOVI && vc4_label_ind != ind
+                && !nocode_wanted) {
+                int32_t c = la.c;
+                c = dsz == VC4_LDB ? (uint8_t)c : dsz == VC4_LDSB ? (int8_t)c
+                  : dsz == VC4_LDH ? (uint16_t)c : (int16_t)c;
+                ind = la.pos;
+                la.end = lm.end = -1;
+                vc4_mov_imm(rv, c);
+            } else {
+                vc4_norm(rv, r, dsz);
+                la.end = -1;
+            }
+            if (sv == vtop - 1 && (vtop->r & VT_VALMASK) == r) {
+                /* the assignment's value is the variable's now */
+                vtop->r = VT_LOCAL | VT_LVAL;
+                vtop->r2 = VT_CONST;
+                vtop->c.i = fc;
+                vtop->type = sv->type;
+                vtop->sym = sv->sym;
+            }
+            return;
         }
         if (sv == vtop - 1 && vtop->r == r && la_retarget(r, rv)) {
             /* the stored value is now the variable itself */
@@ -887,6 +1199,78 @@ static void gcall_or_jmp(int is_call)
     }
 }
 
+/* argument i goes into ri: another value there (an argument not yet
+   placed, or a value below the call) moves to a free register instead
+   of the frame, to its own argument register if that is free */
+static int vc4_keep_reg(SValue *p, SValue *end);
+
+static void vc4_free_arg_reg(int i, int nb_args)
+{
+    SValue *p;
+    int t;
+    /* a call that is never run (the right side of 3 || f(x)): its moves
+       are not emitted, so the value stack must not record them */
+    if (nocode_wanted)
+        return;
+    for (p = vc4_vstack(); p < vtop; p++) {
+        if ((p->r & VT_VALMASK) != i && p->r2 != i)
+            continue;
+        /* a value below the call: straight to where it survives the call */
+        if (p <= vtop - nb_args && vc4_keep_reg(p, vtop - 1))
+            return;
+        t = vc4_free_tmp(i);
+        if (t < 0 || (vtop->r & VT_VALMASK) == t || vtop->r2 == t)
+            return;   /* tccgen.c's get_reg() spills it */
+        vc4_mov_reg(t, i);
+        for (; p < vtop; p++) {
+            if ((p->r & VT_VALMASK) == i)
+                p->r = (p->r & ~VT_VALMASK) | t;
+            if (p->r2 == i)
+                p->r2 = t;
+        }
+        return;
+    }
+}
+
+/* before a call: values below the call's entries that sit in r0-r5 move
+   to a free one of r8-r23 (callee-saved, the push is widened as for
+   register variables) instead of the frame; values in r8-r23 survive
+   the call as they are. The register is free again once nothing on the
+   value stack holds it. Not in functions whose saved registers have a
+   fixed layout (variadic) or with inline asm. */
+/* move p's register (one of r0-r5) to a free one of r8-r23, for p and
+   every entry up to end that holds it; 0 if not possible */
+static int vc4_keep_reg(SValue *p, SValue *end)
+{
+    SValue *q;
+    int r = p->r & VT_VALMASK, i;
+    if (r >= VT_CONST || r > 5 || p->r2 < VT_CONST || nocode_wanted
+        || func_regsave || regvar_asm
+        || (i = vc4_regvar_free_from(0)) < 0)
+        return 0;
+    while (nb_regvar <= i)
+        regvar_off[nb_regvar++] = REGVAR_FREE;
+    regvar_off[i] = REGVAR_TEMP;
+    vc4_mov_reg(8 + i, r);
+    for (q = p; q <= end; q++)
+        if ((q->r & VT_VALMASK) == r)
+            q->r = (q->r & ~VT_VALMASK) | (8 + i);
+    return 1;
+}
+
+static void vc4_save_regs(int n)
+{
+    SValue *p;
+    int r;
+    for (p = vc4_vstack(); p <= vtop - n; p++) {
+        r = p->r & VT_VALMASK;
+        if (r >= 8 && r < 8 + REGVAR_MAX && p->r2 >= VT_CONST)
+            continue;
+        if (!vc4_keep_reg(p, vtop - n))
+            save_reg_upstack(p->r, n);
+    }
+}
+
 ST_FUNC void gfunc_call(int nb_args)
 {
     int i, nreg = nb_args < 6 ? nb_args : 6;
@@ -895,6 +1279,21 @@ ST_FUNC void gfunc_call(int nb_args)
     if (fn_leaf)
         tcc_error("VC4: internal: a call in %s, taken as a leaf function", funcname);
     vc4_inc_flush_sv(NULL);
+    /* a long long argument is two words, low first, in the next two
+       registers with no alignment, split between r5 and the stack when
+       it starts in r5 (as GCC does): it becomes two int arguments */
+    for (i = 0; i < nb_args; i++) {
+        int k = nb_args - i - 1;   /* arguments after it */
+        if ((vtop[1 + i - nb_args].type.t & VT_BTYPE) != VT_LLONG)
+            continue;
+        vrotb(k + 1);
+        lexpand();          /* low, high on top */
+        vrott(k + 2);       /* high before the later arguments */
+        vrott(k + 2);       /* low before high */
+        nb_args++, i++;
+    }
+    nreg = nb_args < 6 ? nb_args : 6;
+    stack = (nb_args - nreg) * 4;
     for (i = 0; i < nb_args; i++)
         vc4_check_arg_type(&vtop[1 + i - nb_args].type);
 
@@ -912,6 +1311,7 @@ ST_FUNC void gfunc_call(int nb_args)
     }
     for (i = 0; i < nreg; i++) {
         vrotb(nb_args - i);
+        vc4_free_arg_reg(i, nb_args);
         gv(RC_R(i));
         vrott(nb_args - i);
     }
@@ -920,7 +1320,7 @@ ST_FUNC void gfunc_call(int nb_args)
             tcc_error("VC4: internal: argument %d not in r%d", i, i);
 
     vrotb(nb_args + 1);
-    save_regs(nb_args + 1);
+    vc4_save_regs(nb_args + 1);
     gcall_or_jmp(1);
     vtop -= nb_args + 1;
     if (stack)
@@ -943,7 +1343,20 @@ ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int 
        r7 + 0, 4, 8      saved r6, r7, lr
        r7 + 12 .. 32     r0 .. r5
        r7 + 36 ...       stack arguments                                  */
-static int func_regsave;
+/* rd = the stack argument word at addr (offset above the frame pointer
+   with r6, r7, lr saved), patched by gfunc_epilog */
+static void vc4_stack_arg(int rd, int addr)
+{
+    if (nb_sarg == SARG_MAX)
+        tcc_error("VC4: more than %d words of stack arguments", SARG_MAX);
+    if (rd == TREG_R6)
+        r6_used = 1;
+    fp_used = 1;
+    sarg_pos[nb_sarg] = ind;
+    sarg_off[nb_sarg] = addr + VC4_FP_BIAS;
+    sarg_rd[nb_sarg++] = rd;
+    vc4_ldst32(VC4_LD, rd, FP, addr + VC4_FP_BIAS);
+}
 
 ST_FUNC void gfunc_prolog(Sym *func_sym)
 {
@@ -957,6 +1370,8 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     for (i = 0; i < 6; i++)   /* after an error in the last function */
         reg_classes[i] |= RC_INT;
     fn_start = ind;
+    fn_sym = func_sym;
+    nb_hwp = 0;
     nb_brs = 0;
     fn_asm = 0;
     pinc.on = 0;
@@ -982,16 +1397,10 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
     func_sub_sp_offset = ind;
     vc4_alu32i16(VC4_ADD, VC4_SP, 0); /* patched by gfunc_epilog */
     addr = func_regsave ? 36 : 12;
-    /* stack arguments sit above the saved registers, at offsets fixed
-       here: a function with any keeps its variables in memory */
-    regvar_off_func = 0;
-    for (i = (func_vt.t & VT_BTYPE) == VT_STRUCT, sym = func_type->ref;
-         (sym = sym->next) != NULL; i++)
-        ;
-    regvar_off_func = i > 6;
+    nb_sarg = 0;
     sym = func_type->ref;
     i = func_vt.t & VT_BTYPE;
-    fn_leaf = regvar_leaf && !func_regsave && !regvar_off_func
+    fn_leaf = regvar_leaf && !func_regsave
         && i != VT_STRUCT && i != VT_LLONG && !is_float(i)
         && !tcc_state->do_bounds_check && !tcc_state->test_coverage;
     nb_argrv = 0;
@@ -1008,6 +1417,41 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
         n++;
     }
     while ((sym = sym->next) != NULL) {
+        if ((sym->type.t & VT_BTYPE) == VT_LLONG) {
+            /* two words, low first, in the next two registers; one
+               starting in r5 has its high word on the stack (as GCC) */
+            if (n >= 6 && func_regsave) {
+                gfunc_set_param(sym, addr, 0);
+                addr += 8;
+            } else if (n >= 6) {
+                loc = (loc - 8) & -8;
+                vc4_stack_arg(TREG_R6, addr);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + VC4_FP_BIAS);
+                vc4_stack_arg(TREG_R6, addr + 4);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + 4 + VC4_FP_BIAS);
+                addr += 8;
+                gfunc_set_param(sym, loc, 0);
+            } else if (func_regsave) {
+                /* r0-r5 and the stack arguments lie in one row */
+                gfunc_set_param(sym, 12 + 4 * n, 0);
+                if (n == 5)
+                    addr += 4;
+                n += 2;
+            } else {
+                loc = (loc - 8) & -8;
+                vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
+                if (n < 6) {
+                    vc4_ldst(VC4_ST, n++, FP, loc + 4 + VC4_FP_BIAS);
+                } else {
+                    vc4_stack_arg(TREG_R6, addr);
+                    vc4_ldst(VC4_ST, TREG_R6, FP, loc + 4 + VC4_FP_BIAS);
+                    addr += 4;
+                    n++;
+                }
+                gfunc_set_param(sym, loc, 0);
+            }
+            continue;
+        }
         vc4_check_arg_type(&sym->type);
         if (n < 6 && func_regsave) {
             gfunc_set_param(sym, 12 + 4 * n++, 0);
@@ -1017,19 +1461,34 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
                 && vc4_regvar_name(sym->v, &sym->type)) {
                 /* stays in rn, which is no longer allocated */
                 argrv_off[nb_argrv] = loc;
+                argrv_sz[nb_argrv] = vc4_accsz(&sym->type, 0);
                 argrv_reg[nb_argrv++] = n;
                 reg_classes[n] &= ~RC_INT;
+                if (argrv_sz[nb_argrv - 1] != VC4_LD)
+                    vc4_norm(n, n, argrv_sz[nb_argrv - 1]);
                 n++;
             } else if (vc4_regvar_wanted(sym->v, &sym->type)) {
-                regvar_off[nb_regvar] = loc;
-                vc4_mov_reg(8 + nb_regvar++, n++);
+                int rv = vc4_regvar_take(sym->v, loc, &sym->type);
+                vc4_norm(rv, n++, vc4_accsz(&sym->type, 0));
             } else {
                 vc4_ldst(VC4_ST, n++, FP, loc + VC4_FP_BIAS);
             }
             gfunc_set_param(sym, loc, 0);
-        } else {
+        } else if (func_regsave) {
             gfunc_set_param(sym, addr, 0);
             addr += 4;
+        } else {
+            loc -= 4;
+            if (vc4_regvar_wanted(sym->v, &sym->type)) {
+                int rv = vc4_regvar_take(sym->v, loc, &sym->type);
+                vc4_stack_arg(rv, addr);
+                vc4_norm(rv, rv, vc4_accsz(&sym->type, 0));
+            } else {
+                vc4_stack_arg(TREG_R6, addr);
+                vc4_ldst(VC4_ST, TREG_R6, FP, loc + VC4_FP_BIAS);
+            }
+            addr += 4;
+            gfunc_set_param(sym, loc, 0);
         }
     }
 }
@@ -1038,9 +1497,10 @@ ST_FUNC void gfunc_prolog(Sym *func_sym)
    value for x++). Returns 0 when tccgen.c's generic path must do it. */
 ST_FUNC int vc4_inc_regvar(int post, int d)
 {
-    int rv = vc4_regvar_of(vtop), r = 0, align;
+    int rv = vc4_regvar_of(vtop), r = 0, align, sz;
 
-    if (rv < 0 || nocode_wanted)
+    /* _Bool: tccgen.c's path (x++ sets it to 1) */
+    if (rv < 0 || nocode_wanted || (vtop->type.t & VT_BTYPE) == VT_BOOL)
         return 0;
     vc4_inc_flush_sv(NULL);   /* an earlier p++ */
     if ((vtop->type.t & VT_BTYPE) == VT_PTR) {
@@ -1058,6 +1518,7 @@ ST_FUNC int vc4_inc_regvar(int post, int d)
     }
     if (post) {
         r = get_reg(RC_INT);
+        pi.pos = ind;
         vc4_mov_reg(r, rv);
     }
     li.pos = ind;
@@ -1065,9 +1526,18 @@ ST_FUNC int vc4_inc_regvar(int post, int d)
     li.end = ind, li.rd = rv, li.d = d;
     if (d < -8 || d > 7)
         li.end = -1;
+    if ((sz = vc4_slot_sz(vtop->c.i)) != VC4_LD) {
+        vc4_norm(rv, rv, sz);   /* char, short: wraps as in memory */
+        li.end = -1;
+    }
     if (post) {
         vtop->r = r;
         vtop->r2 = VT_CONST;
+        pi.add = li.pos, pi.end = ind, pi.r = r;
+        if (pi.end - pi.pos <= (int)sizeof pi.b)
+            memcpy(pi.b, cur_text_section->data + pi.pos, pi.end - pi.pos);
+        else
+            pi.end = -1;
     }
     return 1;
 }
@@ -1119,10 +1589,120 @@ static int vc4_relax_map(int x, int *sav)
     return x - sav[lo];
 }
 
+/* Loop placement (tinycc #40). On the Pi's VPU a tight loop (innermost,
+   at most 32 bytes, no call, no access to a fixed address) loses a cycle
+   per iteration when one of its instructions starts in the 32-byte fetch
+   block after the one its head is in, and two with its head at offset 30
+   (pi-tests 1354: loops of 6-18 bytes at all 16 offsets; straddling a
+   boundary alone costs nothing, a 30-byte loop is flat). Smaller, for
+   crc32 (pi-tests 1213, 1354): a loop that ends exactly at a block end is
+   fastest. The function [start, end) is the last code in the section;
+   loop i runs from head[i] to tail[i] (the end of its backward branch),
+   weight[i] its weight, negative for an innermost loop without fixed-
+   address access (vc4_relax). A function moves only if one of its tight
+   loops is slow where it is; then each tight loop scores 8 with its head
+   at 30, 4 with an instruction starting in the next block, 0 when it
+   ends at a block end and 1 otherwise, times its weight, and the function
+   moves by the smallest even shift 2..30 with the least score (rule TG,
+   pi-tests 1355: as fast as always aiming at the block end, at about half
+   the code). The gap before it is filled with nops and never runs; its
+   relocations and symbol move with it. */
+static int vc4_insn_len(unsigned h)
+{
+    return h < 0x8000 ? 2 : h < 0xe000 ? 4 : h < 0xf800 ? 6 : 10;
+}
+
+static void vc4_align_loops(int *head, int *tail, int *weight, int n,
+                            int start, int end)
+{
+    unsigned char *d;
+    int s, i, best = 0, bestw = -1, w, a, len, hp, ep, sc, slow;
+    int *last;
+    ElfW_Rel *rel;
+
+    /* tight: innermost (negative weight, see vc4_relax), at most 32
+       bytes, no call (bl: 1001 cccc 1...) */
+    for (i = 0; i < n; i++) {
+        if (weight[i] > 0 || tail[i] - head[i] > 32) {
+            if (weight[i] < 0)
+                weight[i] = -weight[i];
+            continue;
+        }
+        for (a = head[i]; a < tail[i]; a += len) {
+            unsigned h = read16le(cur_text_section->data + a);
+            len = vc4_insn_len(h);
+            if ((h & 0xf080) == 0x9080)
+                break;
+        }
+        if (a < tail[i])
+            weight[i] = -weight[i];
+    }
+    for (i = 0; i < n && weight[i] > 0; i++)
+        ;
+    if (i == n)
+        return;   /* no tight loop */
+    /* 32-byte aligned text from now on: an offset in the section is an
+       address modulo 32. Raised only here, so objects without tight loops
+       keep their alignment; the offsets of earlier functions stay valid,
+       as the section's start becomes a multiple of 32 */
+    if (cur_text_section->sh_addralign < 32)
+        cur_text_section->sh_addralign = 32;
+
+    last = tcc_malloc(n * sizeof *last);
+    for (i = 0; i < n; i++) {   /* last[i]: start of the last instruction */
+        last[i] = head[i];
+        if (weight[i] > 0)
+            continue;
+        for (a = head[i]; a < tail[i]; a += len)
+            last[i] = a, len = vc4_insn_len(read16le(cur_text_section->data + a));
+    }
+    for (s = 0; s < 32; s += 2) {
+        for (i = w = slow = 0; i < n; i++) {
+            if (weight[i] > 0)
+                continue;
+            hp = (head[i] + s) & 31, ep = (tail[i] + s) & 31;
+            if (hp == 30)
+                sc = 8;
+            else if (((head[i] + s) ^ (last[i] + s)) & ~31)
+                sc = 4;
+            else
+                sc = ep == 0 ? 0 : 1;
+            slow |= sc >= 4;
+            w -= weight[i] * sc;
+        }
+        if (s == 0 && !slow)
+            break;   /* no slow loop where it is: keep it */
+        if (bestw < 0 || w < bestw)
+            best = s, bestw = w;
+        if (w == 0)
+            break;
+    }
+    tcc_free(last);
+    if (best == 0)
+        return;
+    if (end + best > cur_text_section->data_allocated)
+        section_realloc(cur_text_section, end + best);
+    d = cur_text_section->data;
+    memmove(d + start + best, d + start, end - start);
+    for (i = 0; i < best; i += 2)
+        write16le(d + start + i, 0x0001);   /* nop */
+    if (cur_text_section->reloc) {
+        Section *sr = cur_text_section->reloc;
+        for (rel = (ElfW_Rel *)(sr->data + fn_reloc);
+             rel < (ElfW_Rel *)(sr->data + sr->data_offset); rel++)
+            if (rel->r_offset >= (unsigned)start && rel->r_offset < (unsigned)end)
+                rel->r_offset += best;
+    }
+    elfsym(fn_sym)->st_value += best;
+    func_ind += best;
+    ind = end + best;
+}
+
 static void vc4_relax(void)
 {
     unsigned char *d = cur_text_section->data, *old;
-    int i, j, n, changed, end = ind, *sav;
+    int i, j, n, changed, end = ind, *sav, done = 0, nh = 0;
+    int *head = NULL, *tail, *weight;
     ElfW(Sym) *sym;
     ElfW_Rel *rel;
 
@@ -1314,10 +1894,45 @@ static void vc4_relax(void)
             if (rel->r_offset >= (unsigned)fn_start && rel->r_offset < (unsigned)end)
                 rel->r_offset = vc4_relax_map(rel->r_offset, sav);
     }
+    done = 1;
 fail:
+    /* loop heads, at their new addresses if the code was rewritten; a
+       loop inside k others weighs 4^k */
+    head = tcc_malloc(3 * nb_brs * sizeof *head + 1);
+    tail = head + nb_brs;
+    weight = tail + nb_brs;
+    for (i = 0; i < nb_brs; i++) {
+        VC4Br *b = &brs[i];
+        int k = 0;
+        if (b->kind == BR_DEL || b->st == 3 || b->tgt > b->pos)
+            continue;
+        for (j = 0; j < nb_brs; j++)
+            if (j != i && brs[j].kind != BR_DEL && brs[j].tgt <= b->tgt
+                && brs[j].pos > b->pos && brs[j].tgt <= brs[j].pos)
+                k++;
+        for (j = 0; j < nb_brs; j++)   /* another loop inside this one? */
+            if (j != i && brs[j].kind != BR_DEL && brs[j].tgt <= brs[j].pos
+                && brs[j].tgt >= b->tgt && brs[j].pos < b->pos)
+                break;
+        head[nh] = done ? vc4_relax_map(b->tgt, sav) : b->tgt;
+        tail[nh] = done ? vc4_relax_map(vc4_br_start(b), sav) + vc4_br_len(b)
+                        : vc4_br_end(b);
+        weight[nh] = 1 << (2 * (k < 8 ? k : 8));
+        if (j == nb_brs) {   /* innermost: tight unless it polls hardware */
+            int h0 = b->tgt, t0 = vc4_br_end(b);
+            for (j = 0; j < nb_hwp && !(hwp[j] >= h0 && hwp[j] < t0); j++)
+                ;
+            if (j == nb_hwp)
+                weight[nh] = -weight[nh];
+        }
+        nh++;
+    }
     tcc_free(sav);
 reset:
     nb_brs = 0;
+    if (nh)
+        vc4_align_loops(head, tail, weight, nh, fn_start, ind);
+    tcc_free(head);
     if (ind != end) {
         lc.end = li.end = la.end = st_end = -1;
         vc4_label_ind = ind;
@@ -1354,11 +1969,22 @@ ST_FUNC void gfunc_epilog(void)
         vc4_add_imm(VC4_SP, VC4_SP, 36);
         vc4_rts();
     } else {
-        /* r8.. hold the register variables: save them with r6, r7 */
-        vc4_pop_r6_r7_pc_n(nb_regvar);
+        /* r8.. hold the register variables: save them with r6, r7. A
+           count field of 15 (r6-r21) is a special case in resim's
+           stm/ldm with lr (it saves no register; GCC never emits it):
+           save r22 as well */
+        int n = nb_regvar == 14 ? 15 : nb_regvar;
+        vc4_pop_r6_r7_pc_n(n);
         saved_ind = ind;
         ind = regpush_ind;
-        vc4_push_r6_r7_lr_n(nb_regvar);
+        vc4_push_r6_r7_lr_n(n);
+        /* the stack arguments: n more words saved below them */
+        for (i = 0; i < nb_sarg; i++) {
+            if (!VC4_FITS_S(sarg_off[i] + 4 * n, 12))
+                tcc_error("VC4: stack arguments out of reach");
+            ind = sarg_pos[i];
+            vc4_ldst32(VC4_LD, sarg_rd[i], FP, sarg_off[i] + 4 * n);
+        }
         ind = saved_ind;
     }
     saved_ind = ind;
@@ -1373,6 +1999,7 @@ ST_FUNC void gfunc_epilog(void)
             brs[nb_brs - 1].imm = func_sub_sp_offset + 4 - del;
     }
     fn_leaf = 0;
+    nb_sarg = 0;
     vc4_relax();
 }
 
@@ -1401,6 +2028,28 @@ ST_FUNC void gen_opi(int op)
     case '|': vop = VC4_OR; break;
     case '^': vop = VC4_EOR; break;
     case '*': vop = VC4_MUL; break;
+    case TOK_UMULL: {
+        /* unsigned 32x32 -> 64: "mulhd.uu hi,a,b; mul lo,a,b". a and b
+           stay unchanged: tccgen's long long multiply uses them again */
+        int a, b, hi, lo;
+        gv2(RC_INT, RC_INT);
+        a = vtop[-1].r, b = vtop->r;
+        hi = get_reg(RC_INT);
+        vc4_alu32(VC4_MULHD_UU, VC4_AL, hi, a, b);
+        vtop->r2 = hi;   /* busy for the next get_reg */
+        lo = get_reg(RC_INT);
+        vtop->r2 = VT_CONST;
+        /* get_reg spills the oldest value first, never a or b here */
+        if (vtop[-1].r != a || vtop->r != b)
+            tcc_error("VC4: internal: UMULL operand spilled");
+        vc4_alu32(VC4_MUL, VC4_AL, lo, a, b);
+        a = lo;
+        la.end = -1;
+        vtop--;
+        vtop->r = a;
+        vtop->r2 = hi;
+        return;
+    }
     case TOK_SHL: vop = VC4_SHL; break;
     case TOK_SHR: vop = VC4_LSR; break;
     case TOK_SAR: vop = VC4_ASR; break;
@@ -1430,7 +2079,7 @@ ST_FUNC void gen_opi(int op)
     if (vop == VC4_SUB && !vc4_const_op()
         && (vtop[-1].r & (VT_VALMASK | VT_LVAL | VT_SYM)) == VT_CONST
         && vtop[-1].c.i == 0) {
-        int rs = vc4_regvar_of(vtop), pos, tmp = rs < 0;
+        int rs = vc4_opreg(vtop), pos, tmp = rs < 0;
         if (rs < 0)
             rs = gv(RC_INT);
         r = tmp ? rs : get_reg(RC_INT);
@@ -1442,7 +2091,10 @@ ST_FUNC void gen_opi(int op)
             vc4_alu32i(VC4_SIGNEXT, VC4_AL, r, a, 0);
             la_set(pos, r, LA_ALUI, VC4_SIGNEXT, a, 0, 0);
         } else {
-            vc4_alu16(VC4_NEG, r, rs);
+            if (VC4_FAST(rs))
+                vc4_alu16(VC4_NEG, r, rs);
+            else
+                vc4_alu32(VC4_NEG, VC4_AL, r, 0, rs);
             la.end = -1;
         }
         vtop--;
@@ -1452,7 +2104,7 @@ ST_FUNC void gen_opi(int op)
     }
 
     if (vc4_const_op()) {
-        int lr = vc4_regvar_of(vtop - 1);
+        int lr = vc4_opreg(vtop - 1);
         c = vtop->c.i;
         if (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)
             c &= 31;
@@ -1570,7 +2222,7 @@ ST_FUNC void gen_opi(int op)
         goto done;
     }
     {
-        int lr = vc4_regvar_of(vtop - 1), rr = vc4_regvar_of(vtop);
+        int lr = vc4_opreg(vtop - 1), rr = vc4_opreg(vtop);
         if (lr >= 0 || rr >= 0) {
             fr = rr >= 0 ? rr : gv(RC_INT);
             if (lr >= 0) {
@@ -1580,11 +2232,24 @@ ST_FUNC void gen_opi(int op)
                     lc_set(pos, lr, fr);
                     goto done;
                 }
-                int pos;
-                r = get_reg(RC_INT);
+                int pos, n = 0;
+                SValue *p;
+                /* the right operand's register is free after the op:
+                   the result goes there ("or r0,r9" for r0 = r9 | r0) */
+                for (p = vc4_vstack(); p < vtop; p++)
+                    n += (p->r & VT_VALMASK) == fr || p->r2 == fr;
+                r = rr < 0 && !n && fr < 6 && (reg_classes[fr] & RC_INT)
+                    ? fr : get_reg(RC_INT);
                 pos = ind;
-                vc4_alu32(vop, VC4_AL, r, lr, fr);
-                la_set(pos, r, LA_ALU, vop, lr, fr, 0);
+                if (r == fr && VC4_FAST(r) && VC4_FAST(lr)
+                    && (vop == VC4_ADD || vop == VC4_AND || vop == VC4_OR
+                        || vop == VC4_EOR || vop == VC4_MUL)) {
+                    vc4_alu16(vop, r, lr);
+                    la_set(pos, r, LA_ALU, vop, r, lr, 0);
+                } else {
+                    vc4_alu32(vop, VC4_AL, r, lr, fr);
+                    la_set(pos, r, LA_ALU, vop, lr, fr, 0);
+                }
                 vtop[-1].r = r;
                 vtop[-1].r2 = VT_CONST;
             } else {

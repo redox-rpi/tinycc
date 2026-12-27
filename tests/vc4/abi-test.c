@@ -211,6 +211,126 @@ static int addr_cast(void)
     return x;
 }
 
+/* register variables in r8-r23 (callee-saved): live across calls, with
+   14 of them (stm/ldm r6-r21 is a special case, so r6-r22 is saved)
+   and with 16 */
+static int id(int x) { return x; }
+static int regs14(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10;
+}
+
+static int regs16(int s)
+{
+    int v0 = s, v1 = s + 1, v2 = s + 2, v3 = s + 3, v4 = s + 4, v5 = s + 5;
+    int v6 = s + 6, v7 = s + 7, v8 = s + 8, v9 = s + 9, v10 = s + 10;
+    int v11 = s + 11, v12 = s + 12;
+    int i, t = 0;
+    for (i = 0; i < 3; i++)
+        t += id(v0 + i) * v1 + v2 - v3 + v4 * v5 + v6 - v7 + v8 + v9 * v10
+             - v11 + v12;
+    return t + v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11
+           + v12 + regs14(t);
+}
+
+/* inline asm in a function with register variables: its clobbers of
+   r8-r23 are saved around it, its operands come in r0-r5 */
+static int asm_regs(int n)
+{
+    int i, s = 0, t = 3;
+    for (i = 0; i < n; i++) {
+#ifdef __vc4__
+        __asm__ volatile("mov r8, r0\n\tmov r9, r0" ::: "r8", "r9");
+        s += i * t;
+        __asm__ volatile("add %0, %1" : "+r"(s) : "r"(i));
+#else   /* the host's reference */
+        s += i * t;
+        s += i;
+#endif
+    }
+    return s + t;
+}
+
+/* char, short and _Bool register variables widened to int (the integer
+   promotions) are used in their register, with no copy: the variable
+   written while its promoted value is still in use */
+static int widen_regs(int n)
+{
+    unsigned char c = (unsigned char)(n * 37);
+    signed char d = (signed char)(n * -29);
+    short h = (short)(n * -1000);
+    _Bool b = n & 1;
+    int t = 0, k;
+    for (k = 0; k < 6; k++) {
+        t += c * 3 + d - h + (b ? 7 : 11);
+        t ^= (c << 3) | (d >> 1);
+        c = c * 5 + c;               /* the old value on both sides */
+        d = (signed char)(d - (d >> 2) + id(d));
+        h = (short)(h + c - d);
+        t += (c > d) + (h < 0) + (d < 0 ? d : -d);
+        t += id(c) + id(d) + id(h) + id(b);
+        t += c++;
+        t += c + d--;
+        t += d;
+        b = !b;
+    }
+    return t + c + d + h + b;
+}
+
+/* long long arguments to GCC code (ll_mix, ll_split in abi-main.c) and
+   the 32x32 -> 64 multiply */
+unsigned long long ll_mix(int a, unsigned long long b, int c, int d, int e,
+                          unsigned long long f);
+unsigned long long ll_split(int a, int b, int c, int d, int e, unsigned long long f);
+static unsigned ll_calls(unsigned x)
+{
+    unsigned long long m = (unsigned long long)x * (x + 12345u);
+    unsigned long long r = ll_mix(1, m, 2, 3, 4, m + 0x123456789ull);
+    unsigned long long s = ll_split(5, 6, 7, 8, 9, m * 7);
+    return (unsigned)m ^ (unsigned)(m >> 32) ^ (unsigned)r ^ (unsigned)(r >> 32)
+           ^ (unsigned)s ^ (unsigned)(s >> 32);
+}
+
+/* a call in code that never runs (3 || f(x)) must not move the
+   register that holds the store's address */
+static int dead_target, *dead_p = &dead_target, **dead_pp = &dead_p;
+static int dead_f(int x) { return x + 1; }
+static int dead_call(int e)
+{
+    **dead_pp = 3 || dead_f(e);
+    **dead_pp += 0 && dead_f(e + 1);
+    return dead_target;
+}
+
+/* stack arguments in functions with register variables (#44): the
+   saved registers grow with them, the arguments stay where the caller
+   put them */
+static int sa_g(int x) { return x * 3 + 1; }
+static int stack_args(int a, int b, int c, int d, int e, int f, short g,
+                      unsigned char h, int *p)
+{
+    int i, s = 0;
+    short *pg = &g;
+    for (i = 0; i < h; i++)
+        s += sa_g(i + g) ^ (a + b * c - d + e * f);
+    *p = s;
+    return s + *pg + h;
+}
+static unsigned long long ll_stack(int a, int b, int c, int d, int e, int f,
+                                   unsigned long long g, int h)
+{
+    int i;
+    unsigned long long s = 0;
+    for (i = 0; i < h; i++)
+        s += g * (unsigned)(a + i) + sa_g(b + c + d + e + f);
+    return s;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -236,4 +356,16 @@ void run_tests(void)
     printf("data_offsets %d\n", data_offsets());
     a = asr0(-1000001); b = asr0(77);
     printf("asr0 %d %d\n", a, b);
+    a = regs14(3); b = regs16(5); c = regs14(-7); d = regs16(-1);
+    printf("regs %d %d %d %d %d\n", a, b, c, d, a + b + c + d);
+    printf("asm_regs %d\n", asm_regs(10));
+    printf("widen_regs %d %d %d\n", widen_regs(3), widen_regs(-5), widen_regs(200));
+    printf("ll_calls %u %u %u\n", ll_calls(3), ll_calls(0x89abcdefu), ll_calls(0xffffffffu));
+    printf("dead_call %d\n", dead_call(5));
+    a = stack_args(1, 2, 3, 4, 5, 6, -7, 200, &b);
+    printf("stack_args %d %d\n", a, b);
+    {
+        unsigned long long l = ll_stack(1, 2, 3, 4, 5, 6, 0x123456789ull, 5);
+        printf("ll_stack %u %u\n", (unsigned)l, (unsigned)(l >> 32));
+    }
 }
