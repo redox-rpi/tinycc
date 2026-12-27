@@ -381,7 +381,7 @@ static int ur_mix(int *a, struct kk *q)
     for (k = 2; k < 2; k++)            /* runs never: k stays 2 */
         s += 1000;
     s += k;
-    for (k = 0; k <= 2; k++)
+    for (k = 0; (k <= 2); k++)         /* in parentheses, as csmith writes it */
         for (j = 0; j < 3; j++)        /* nested: both unrolled */
             s = s * 3 + (k == j ? 5 : k - j);
     for (k = 0; k < 5; k++) {          /* break: stays a loop */

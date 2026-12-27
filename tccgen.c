@@ -7423,7 +7423,7 @@ static void loop_expr(TokenString *s)
 }
 
 /* Complete unrolling, -O2 only (tinycc #14). A for loop
-       for (k = C0; k OP C1; INC) BODY
+       for (k = C0; k OP C1; INC) BODY     (or "(k OP C1)")
    with k an integer variable (int, short, char, signed or not; not
    volatile), C0 and C1 constants >= 0, OP one of < <= != > >=, INC one of
    ++k --k k++ k-- k += C k -= C, that runs at most LOOP_UNROLL_MAX times,
@@ -7477,22 +7477,27 @@ static void loop_unroll_init(TokenString *s, LoopUnroll *u)
 /* the condition and increment, k's type, and the values of k */
 static void loop_unroll_head(TokenString *c, TokenString *inc, LoopUnroll *u)
 {
-    int t[4], n, op, bits;
+    int t[5], n, op, bits;
     long long lim, step, x;
-    CValue cv[4];
+    CValue cv[5];
     Sym *s;
 
     if (!u->ok)
         return;
     u->ok = 0;
-    n = tok_str_tokens(c, t, cv, 4);
+    n = tok_str_tokens(c, t, cv, 5);
+    if (n == 5 && t[0] == '(' && t[4] == ')') {   /* (k < C1) */
+        memmove(t, t + 1, 3 * sizeof *t);
+        memmove(cv, cv + 1, 3 * sizeof *cv);
+        n = 3;
+    }
     if (n != 3 || t[0] != u->id || !loop_const(t[2], &cv[2], &lim))
         return;
     op = t[1];
     if (op != TOK_LT && op != TOK_LE && op != TOK_NE && op != TOK_GT
         && op != TOK_GE)
         return;
-    n = tok_str_tokens(inc, t, cv, 4);
+    n = tok_str_tokens(inc, t, cv, 5);
     if (n == 2 && (t[0] == TOK_INC || t[0] == TOK_DEC) && t[1] == u->id)
         step = t[0] == TOK_INC ? 1 : -1;
     else if (n == 3 && t[0] == u->id && (t[1] == TOK_A_ADD || t[1] == TOK_A_SUB)
