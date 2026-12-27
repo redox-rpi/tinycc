@@ -170,6 +170,10 @@ int main(int argc, char **argv)
     /* gas picks "add rd,ra,imm6 << n" where the value allows (also 4
        bytes), so these use values it cannot shift */
     T(1, vc4_add32i16(1, 7, 252), "add r1,r7,252");
+    T(1, vc4_ldst16_sp(1, 1, 0), "st r1,(sp)");
+    T(1, vc4_ldst16_sp(1, 15, 124), "st r15,(sp+0x7c)");
+    T(1, vc4_ldst16_sp(0, 2, 8), "ld r2,(sp+0x8)");
+    T(1, vc4_ldst16_sp(0, 0, 60), "ld r0,(sp+0x3c)");
     T(1, vc4_add32i16(7, VC4_SP, -63), "add r7,sp,-63");
     T(1, vc4_add32i16(VC4_SP, 7, 63), "add sp,r7,63");
     T(1, vc4_add32i16(10, VC4_SP, 32767), "add r10,sp,32767");
