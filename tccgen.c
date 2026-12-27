@@ -7394,9 +7394,8 @@ static int loop_save_expr(TokenString **s1, TokenString **s2, int end)
    tokens is compiled twice (entry test and end test); a longer one only at
    the end, reached by a jump on entry. Up to 3 tokens, enough for
    "i < n", for -Os and -O2 alike (tinycc #14: 8 tokens cost about 170
-   bytes of the firmware and saved 0.05 % of the instructions in resim,
-   but moved the boot screen's text() loop and made bs 0.6 % slower on
-   the Pi, pi-tests 1390). */
+   bytes of the firmware for 0.05 % fewer instructions in resim, and
+   nothing measurable on the Pi). */
 #define LOOP_DUP_TOKENS 3
 
 /* the body's start: a jump target (from the test at the end) that is
@@ -7603,8 +7602,7 @@ static int loop_body_ok(TokenString *s, LoopUnroll *u)
             || x == TOK_ASM1 || x == TOK_ASM2 || x == TOK_ASM3
             || x == TOK_LABEL
             /* an inner loop: its own iterations dominate, unrolling the
-               outer one only copies it (tinycc #14: bootscreen.c add_line
-               became 0.7 % slower in bs on the Pi, pi-tests 1391/1393) */
+               outer one only copies it and costs bytes (tinycc #14) */
             || x == TOK_FOR || x == TOK_WHILE || x == TOK_DO)
             goto done;
         if (x == '?')

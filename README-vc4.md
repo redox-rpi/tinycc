@@ -102,6 +102,9 @@ Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
 (or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
 flag) for the smallest. They differ in one place, unrolling, marked below; every
 other optimisation makes code both smaller and faster and runs for both.
+On the Pi `-O2` is not yet faster than `-Os` (see
+[vc4-components.md](docs/vc4-components.md), Goals), so `-Os` stays the
+default.
 
 What vc4-tcc does beyond TinyCC's usual code:
 - loops: the `for` increment and the loop condition are compiled after the

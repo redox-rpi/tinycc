@@ -75,10 +75,16 @@ optimisations below make code smaller and faster at once and run for
 both. Loop placement is off for both (`-DVC4_LOOP_PLACEMENT=1` builds it
 in): on the Pi `-O2` with it was 0.7 % slower in `bs` than `-Os` without
 it and not faster elsewhere (pi-tests 1385, 1387). A longer duplicated
-loop entry test for `-O2` (8 tokens) was dropped too: it moved the boot
-screen's `text()` loop in the fetch blocks and made `bs` 0.6 % slower
-(pi-tests 1390). Code that is the same for both goals then also sits at
-the same addresses unless unrolling changes something before it.
+loop entry test for `-O2` (8 tokens) was dropped too: about 170 bytes for
+0.05 % fewer instructions in resim.
+
+On the Pi `-O2` is not yet faster than `-Os`, so `-Os` stays the
+default. In `fb` and `fl` the two builds are as fast as each other
+(pi-tests 1385, 1387). `bs` is 0.7–1.1 % slower with every `-O2` build
+so far (pi-tests 1390–1397), even with `bootscreen.c` the same code at
+the same addresses, without UART output in the timing, with the data
+moved as `-O2` moves it, and with the boot screen's data aligned to 32
+bytes. The cause was not found; the hunt stopped there (#14).
 
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
@@ -141,9 +147,8 @@ the same addresses unless unrolling changes something before it.
   read ahead (a `{...}` block, or a statement up to its `;` with no
   `if`/`for`/`while`/`do`/`switch`) and given back to the parser when
   the loop stays a loop: `break`, `continue`, `goto`, labels, `case`,
-  `static`, inline asm, an inner loop (its iterations dominate; unrolling
-  the outer one made the boot screen's `add_line` 0.7 % slower on the
-  Pi, pi-tests 1391/1393), `k` changed, `&k` or a possible declaration of
+  `static`, inline asm, an inner loop (its iterations dominate, so
+  unrolling the outer one only adds bytes), `k` changed, `&k` or a possible declaration of
   `k` in the body. `k` gets its final value after the copies unless the
   loop head declared it. The firmware's `crc32` bit loop becomes eight
   copies of its 4 instructions (fb-sim: 15.6 % fewer instructions).
