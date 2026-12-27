@@ -70,9 +70,9 @@ in `rts`.
 
 **Goals** ([#14](https://github.com/redox-rpi/tinycc/issues/14)):
 `-O2` or higher (`tcc_state->optimize >= 2`) chooses speed, anything
-else size. Only loop placement and the length of the duplicated loop
-entry test depend on it; the other optimisations below make code smaller
-and faster at once and run for both.
+else size. Only loop placement, the length of the duplicated loop
+entry test and complete unrolling depend on it; the other optimisations
+below make code smaller and faster at once and run for both.
 
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
@@ -126,6 +126,20 @@ and faster at once and run for both.
   A condition of up to 8 tokens with `-O2`, 3 otherwise, is also
   compiled at the top as the entry test; a longer one is reached by a
   jump on entry (#14).
+- *Complete unrolling* (`tccgen.c`, `-O2` only, #14): a loop
+  `for (k = C0; k OP C1; INC)` with an integer variable `k`, constants
+  C0 and C1, OP one of `< <= != > >=` and INC `++k`, `--k`, `k += C`
+  or `k -= C` that runs at most 8 times becomes its body that many
+  times, `k` replaced by its value in each copy (a constant, which the
+  backend folds: `a[k]` becomes `ld r,(rp+off)`), at most 192 body tokens
+  over all copies. The init is read ahead and then compiled, the body is
+  read ahead (a `{...}` block, or a statement up to its `;` with no
+  `if`/`for`/`while`/`do`/`switch`) and given back to the parser when
+  the loop stays a loop: `break`, `continue`, `goto`, labels, `case`,
+  `static`, inline asm, `k` changed, `&k` or a possible declaration of
+  `k` in the body. `k` gets its final value after the copies unless the
+  loop head declared it. The firmware's `crc32` bit loop becomes eight
+  copies of its 4 instructions (fb-sim: 15.6 % fewer instructions).
 - *Fused loop branch:* `add rd,#i; cmp rd,rs; b<cc> top` at the end of a
   loop becomes one `addcmpb<cc> rd,#i,rs,top`, as GCC does.
 - *Retargeting:* a value stored into a register variable is computed
@@ -220,7 +234,8 @@ define (list in `README-vc4.md`):
   `__attribute__((section))` on a prototype also applies to the
   definition, as in GCC.
 - `tccasm.c`: `.irp`, `.incbin`; `.align N` means 2^N bytes for VC4.
-- `tccpp.c`: `#` starts an immediate in VC4 assembly; `tok_macro_top()`.
+- `tccpp.c`: `#` starts an immediate in VC4 assembly; `tok_macro_top()`;
+  `tok_str_tokens()` reads a token string's tokens (loop unrolling).
 - `tccelf.c`: `-Wl,-Map=FILE` writes section and symbol addresses.
 
 ## The simulator: resim (vc4emul)

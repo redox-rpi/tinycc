@@ -100,7 +100,7 @@ reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
 Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
 (or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
-flag) for the smallest. They differ in two places, marked below; every
+flag) for the smallest. They differ in three places, marked below; every
 other optimisation makes code both smaller and faster and runs for both.
 
 What vc4-tcc does beyond TinyCC's usual code:
@@ -142,6 +142,11 @@ What vc4-tcc does beyond TinyCC's usual code:
 - `p[i]` for bytes: `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
 - loop placement, `-O2` only: a function with a tight loop that would sit
   badly in the VPU's 32-byte fetch blocks moves by 2-30 bytes (#40).
+- complete unrolling, `-O2` only: `for (k = C0; k < C1; k++)` and
+  similar loops with constant bounds that run at most 8 times become
+  copies of the body with `k` a constant in each (192 body tokens at
+  most); not when the body has `break`, `continue`, `goto`, labels or
+  changes `k`.
 
 How far this is from GCC, and what could come next, is in
 [docs/vc4-optimisations.md](docs/vc4-optimisations.md) and
@@ -171,7 +176,10 @@ than sim-rt has are left out.
   VC4 or with `-DTCC_LOOP_ROTATE` (native `make test` passes with it; such
   a TCC builds itself reproducibly when both stages get the define:
   `make test`'s `tccb` compiles stage 2 without `--extra-cflags`, so with
-  the define given only through `configure` its compare fails). A short
+  the define given only through `configure` its compare fails). With
+  `-O2`, short loops with constant bounds are unrolled completely
+  (`tok_str_tokens()` in `tccpp.c` reads the saved tokens; tests2
+  passes with `-DTCC_LOOP_ROTATE` and `-O2`). A short
   loop condition is compiled twice (entry test and loop end), so a warning
   in it is printed twice; `gind()` marks jump targets for
   vc4-gen.c's store-to-load forwarding (`vc4_label_ind`, declared in

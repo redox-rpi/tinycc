@@ -350,6 +350,70 @@ static unsigned cond_ll(unsigned long long x, int k, unsigned y)
     return (unsigned)(k > 2 ? x >> 4 : x) + (y ? y : k) * (x ? 3 : 5);
 }
 
+/* complete unrolling with -O2 (#14): the loop variable becomes a
+   constant in each copy; loops that must stay loops (break, k changed,
+   &k, a label) give their body back to the parser */
+struct kk { int k; };
+static unsigned ur_crc(const unsigned char *p, unsigned n)
+{
+    unsigned crc = 0xffffffffu;
+    while (n--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++)
+            crc = (crc >> 1) ^ (0xedb88320u & -(crc & 1));
+    }
+    return ~crc;
+}
+static int ur_mix(int *a, struct kk *q)
+{
+    int s = 0, k, j;
+    unsigned char c;
+    short h;
+    for (k = 0; k < 4; k++)
+        s += a[k] * k + q->k;          /* k after the loop: 4 */
+    s = s * 7 + k;
+    for (c = 3; c != 0; c--)
+        s = s * 10 + c - 1;            /* unsigned char: c - 1 is int */
+    for (h = 9; h >= -3; h -= 4) {
+        int k = h * 2;                 /* a k of its own */
+        s += k ? k : h;
+    }
+    for (k = 2; k < 2; k++)            /* runs never: k stays 2 */
+        s += 1000;
+    s += k;
+    for (k = 0; k <= 2; k++)
+        for (j = 0; j < 3; j++)        /* nested: both unrolled */
+            s = s * 3 + (k == j ? 5 : k - j);
+    for (k = 0; k < 5; k++) {          /* break: stays a loop */
+        if (a[k] > 30)
+            break;
+        s += a[k];
+    }
+    for (k = 0; k < 2; k++)
+        s = s * 2 + 59 + k;            /* a constant 59 (';') before the end */
+    for (k = 0; k < 3; k++)            /* k changed: stays a loop */
+        s += k++;
+    for (k = 0; k < 4; k++) {          /* labels and goto: stay a loop */
+        if (k == 1)
+            goto skip;
+        s += 3;
+    skip:
+        s ^= k;
+    }
+    for (k = 0; k < 3; k++)
+        if (k & 1) s += 11; else s -= 2;  /* starts with if: not read ahead */
+    return s;
+}
+static unsigned ur_uns(unsigned x)
+{
+    unsigned k, r = 0;
+    for (k = 0; k < 3; k++)
+        r += (x - k) >> 30;            /* unsigned int k: unsigned arithmetic */
+    for (k = 6; k > 0; k -= 2)
+        r = r * 5 + k;
+    return r + k;
+}
+
 void run_tests(void)
 {
     int a, b, c, d, e, f;
@@ -396,5 +460,12 @@ void run_tests(void)
         printf("cond %u %d %d %u %u\n", s, cond_mix(1, 5, 3, 4, 9),
                cond_mix(2, 1, 0, 7, 8), cond_ll(0x123456789ull, 4, 0),
                cond_ll(0, 1, 7));
+    }
+    {
+        int arr[5] = { 3, 9, 27, 81, 5 };
+        struct kk q = { 100 };
+        unsigned char m[9] = "123456789";
+        printf("unroll %u %d %u %u\n", ur_crc(m, 9), ur_mix(arr, &q),
+               ur_uns(1), ur_uns(0x80000001u));
     }
 }
