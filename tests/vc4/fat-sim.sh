@@ -30,7 +30,7 @@ if [ -n "${KEEP:-}" ]; then t=$KEEP; mkdir -p "$t"; rm -rf "${t:?}"/*
 else t=$(mktemp -d); trap 'rm -rf "$t"' EXIT; fi
 inc=(-I"$fw/bootcode" -I"$fw" -I"$fw/vc4_include" -D__VIDEOCORE4__ -DMONITOR=1)
 
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
 	"${inc[@]}" -c "$fw/bootcode/fat.c" -o "$t/fat-tcc.o"
 "${prefix}gcc" -std=c11 -Os -ffreestanding -fno-builtin "${inc[@]}" \
 	-fno-jump-tables -c "$fw/bootcode/fat.c" -o "$t/fat-gcc.o"
@@ -42,12 +42,12 @@ for c in tcc gcc; do
 	[ "$(stat -c %s "$t/sim-$c.bin")" -lt $((16 << 20)) ]
 done
 # everything through vc4-tcc, linked by TCC
-tcc_cc() { "$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "$@"; }
+tcc_cc() { "$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "$@"; }
 tcc_cc -c "$here/sim-crt.S" -o "$t/crt-all.o"
 tcc_cc "${inc[@]}" -c "$here/fat-sim-main.c" -o "$t/main-all.o"
 tcc_cc -c "$here/sim-rt.c" -o "$t/rt-all.o"
 tcc_cc -c "$here/sim-libc.c" -o "$t/libc-all.o"
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0 \
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0 \
 	-Wl,--section-alignment=4 -Wl,--oformat=binary -o "$t/sim-all.bin" \
 	"$t/crt-all.o" "$t/main-all.o" "$t/rt-all.o" "$t/libc-all.o" "$t/fat-tcc.o"
 

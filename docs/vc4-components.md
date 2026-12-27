@@ -68,6 +68,12 @@ dropped at the end of the function and the epilogue does not restore sp.
 A leaf function with nothing to save has no `stm`/`ldm` at all and ends
 in `rts`.
 
+**Goals** ([#14](https://github.com/redox-rpi/tinycc/issues/14)):
+`-O2` or higher (`tcc_state->optimize >= 2`) chooses speed, anything
+else size. Only loop placement and the length of the duplicated loop
+entry test depend on it; the other optimisations below make code smaller
+and faster at once and run for both.
+
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
   scans its tokens once and weights each name by use (×8 per loop level).
@@ -117,6 +123,9 @@ in `rts`.
   stops the compile with an internal error, never wrong code.
 - *Loop rotation* (`tccgen.c`): the loop condition is compiled after the
   body as "jump back if true", so one jump per iteration instead of three.
+  A condition of up to 8 tokens with `-O2`, 3 otherwise, is also
+  compiled at the top as the entry test; a longer one is reached by a
+  jump on entry (#14).
 - *Fused loop branch:* `add rd,#i; cmp rd,rs; b<cc> top` at the end of a
   loop becomes one `addcmpb<cc> rd,#i,rs,top`, as GCC does.
 - *Retargeting:* a value stored into a register variable is computed
@@ -147,8 +156,8 @@ in `rts`.
   unconditional jump to the next instruction is dropped, and
   `b<cc> X; b Y; X:` becomes `b<!cc> Y` when nothing else jumps to the
   `b` (a `?:` whose first value needs no code, #48).
-- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)):
-  after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
+- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)),
+  with `-O2` only (#14): after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
   (nops before it, never run) when one of its tight loops sits badly in
   the VPU's 32-byte fetch blocks. A tight loop is innermost, at most 32
   bytes, has no call and no access to a fixed address (hardware polling).

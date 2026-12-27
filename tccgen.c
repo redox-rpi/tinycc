@@ -7392,8 +7392,11 @@ static int loop_save_expr(TokenString **s1, TokenString **s2, int end)
 /* loop_save_expr() returns the number of tokens, or -1 for an expression
    that must be compiled in TCC's usual order. A condition up to this many
    tokens is compiled twice (entry test and end test); a longer one only at
-   the end, reached by a jump on entry. */
-#define LOOP_DUP_TOKENS 8
+   the end, reached by a jump on entry. With -O2 (or higher) up to 8
+   tokens; otherwise (-Os, no flag) up to 3, enough for "i < n" (tinycc
+   #14: 8 tokens cost about 170 bytes of the firmware and save 0.05 % of
+   the instructions in resim). */
+#define LOOP_DUP_TOKENS (tcc_state->optimize >= 2 ? 8 : 3)
 
 /* the body's start: a jump target (from the test at the end) that is
    only reached through the entry test, so unlike gind() it leaves code
