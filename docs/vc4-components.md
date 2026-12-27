@@ -70,12 +70,15 @@ in `rts`.
 
 **Goals** ([#14](https://github.com/redox-rpi/tinycc/issues/14)):
 `-O2` or higher (`tcc_state->optimize >= 2`) chooses speed, anything
-else size. Only the length of the duplicated loop entry test and
-complete unrolling depend on it; the other optimisations below make code
-smaller and faster at once and run for both. Loop placement is off for
-both (`-DVC4_LOOP_PLACEMENT=1` builds it in): on the Pi `-O2` with it was
-0.7 % slower in `bs` than `-Os` without it and not faster elsewhere
-(pi-tests 1385, 1387).
+else size. Only complete unrolling depends on it; the other
+optimisations below make code smaller and faster at once and run for
+both. Loop placement is off for both (`-DVC4_LOOP_PLACEMENT=1` builds it
+in): on the Pi `-O2` with it was 0.7 % slower in `bs` than `-Os` without
+it and not faster elsewhere (pi-tests 1385, 1387). A longer duplicated
+loop entry test for `-O2` (8 tokens) was dropped too: it moved the boot
+screen's `text()` loop in the fetch blocks and made `bs` 0.6 % slower
+(pi-tests 1390). Code that is the same for both goals then also sits at
+the same addresses unless unrolling changes something before it.
 
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
@@ -126,9 +129,8 @@ both (`-DVC4_LOOP_PLACEMENT=1` builds it in): on the Pi `-O2` with it was
   stops the compile with an internal error, never wrong code.
 - *Loop rotation* (`tccgen.c`): the loop condition is compiled after the
   body as "jump back if true", so one jump per iteration instead of three.
-  A condition of up to 8 tokens with `-O2`, 3 otherwise, is also
-  compiled at the top as the entry test; a longer one is reached by a
-  jump on entry (#14).
+  A condition of up to 3 tokens (`i < n`) is also compiled at the top
+  as the entry test; a longer one is reached by a jump on entry (#14).
 - *Complete unrolling* (`tccgen.c`, `-O2` only, #14): a loop
   `for (k = C0; k OP C1; INC)` with an integer variable `k`, constants
   C0 and C1, OP one of `< <= != > >=` and INC `++k`, `--k`, `k += C`

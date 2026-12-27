@@ -100,15 +100,14 @@ reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
 Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
 (or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
-flag) for the smallest. They differ in two places, marked below; every
+flag) for the smallest. They differ in one place, unrolling, marked below; every
 other optimisation makes code both smaller and faster and runs for both.
 
 What vc4-tcc does beyond TinyCC's usual code:
 - loops: the `for` increment and the loop condition are compiled after the
   body (tokens saved), the condition as "jump back if true"; a short
-  condition also at the top as the entry test (up to 8 tokens with `-O2`,
-  up to 3, enough for `i < n`, otherwise), a longer one is reached by a
-  jump on entry. A lone `x++` increment becomes `++x`.
+  condition also at the top as the entry test (up to 3 tokens, enough for
+  `i < n`), a longer one is reached by a jump on entry. A lone `x++` increment becomes `++x`.
   Expressions with `enum`, `struct`, `union` or `{` keep TCC's usual order
   (scope rules).
 - register variables: before a function is compiled, its body's tokens
