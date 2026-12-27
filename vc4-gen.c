@@ -44,8 +44,10 @@
 
 #define CHAR_IS_UNSIGNED
 
-/* the callee (GCC) may leave char/short results unextended */
-#define PROMOTE_RET
+/* no PROMOTE_RET: the callee extends char/short/_Bool results to 32 bits
+   (GCC 6.2.1 ends such functions with signext/bmask and its callers use r0
+   as it is; vc4-tcc does the same in gfunc_return), so the caller does
+   not extend them again (tinycc #13) */
 
 #else /* !TARGET_DEFS_ONLY */
 
