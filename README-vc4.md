@@ -145,8 +145,8 @@ What vc4-tcc does beyond TinyCC's usual code:
 - complete unrolling, `-O2` only: `for (k = C0; k < C1; k++)` and
   similar loops with constant bounds that run at most 8 times become
   copies of the body with `k` a constant in each (192 body tokens at
-  most); not when the body has `break`, `continue`, `goto`, labels or
-  changes `k`.
+  most); not when the body has `break`, `continue`, `goto`, labels, an
+  inner loop or changes `k`.
 
 How far this is from GCC, and what could come next, is in
 [docs/vc4-optimisations.md](docs/vc4-optimisations.md) and

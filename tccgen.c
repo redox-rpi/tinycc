@@ -7601,7 +7601,11 @@ static int loop_body_ok(TokenString *s, LoopUnroll *u)
         if (x == TOK_BREAK || x == TOK_CONTINUE || x == TOK_GOTO
             || x == TOK_STATIC || x == TOK_CASE || x == TOK_DEFAULT
             || x == TOK_ASM1 || x == TOK_ASM2 || x == TOK_ASM3
-            || x == TOK_LABEL)
+            || x == TOK_LABEL
+            /* an inner loop: its own iterations dominate, unrolling the
+               outer one only copies it (tinycc #14: bootscreen.c add_line
+               became 0.7 % slower in bs on the Pi, pi-tests 1391/1393) */
+            || x == TOK_FOR || x == TOK_WHILE || x == TOK_DO)
             goto done;
         if (x == '?')
             q++;

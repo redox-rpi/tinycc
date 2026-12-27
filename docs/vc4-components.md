@@ -141,7 +141,9 @@ the same addresses unless unrolling changes something before it.
   read ahead (a `{...}` block, or a statement up to its `;` with no
   `if`/`for`/`while`/`do`/`switch`) and given back to the parser when
   the loop stays a loop: `break`, `continue`, `goto`, labels, `case`,
-  `static`, inline asm, `k` changed, `&k` or a possible declaration of
+  `static`, inline asm, an inner loop (its iterations dominate; unrolling
+  the outer one made the boot screen's `add_line` 0.7 % slower on the
+  Pi, pi-tests 1391/1393), `k` changed, `&k` or a possible declaration of
   `k` in the body. `k` gets its final value after the copies unless the
   loop head declared it. The firmware's `crc32` bit loop becomes eight
   copies of its 4 instructions (fb-sim: 15.6 % fewer instructions).
