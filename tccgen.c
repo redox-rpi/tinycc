@@ -5739,7 +5739,7 @@ static void parse_atomic(int atok)
     if (t == VT_BYTE || t == VT_SHORT || t == VT_BOOL) {
 #ifdef PROMOTE_RET
         vtop->r |= BFVAL(VT_MUSTCAST, 1);
-#else
+#elif !defined TCC_TARGET_VC4
         vtop->type.t = VT_INT;
 #endif
     }
@@ -6544,8 +6544,11 @@ special_math_val:
                 if (t == VT_BYTE || t == VT_SHORT || t == VT_BOOL) {
 #ifdef PROMOTE_RET
                     vtop->r |= BFVAL(VT_MUSTCAST, 1);
-#else
+#elif !defined TCC_TARGET_VC4
                     vtop->type.t = VT_INT;
+#else
+                    /* VC4: the callee extended the value (vc4-gen.c), so it
+                       keeps its type: a _Bool stays 0/1 without a compare */
 #endif
                 }
             }

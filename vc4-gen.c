@@ -44,8 +44,10 @@
 
 #define CHAR_IS_UNSIGNED
 
-/* the callee (GCC) may leave char/short results unextended */
-#define PROMOTE_RET
+/* no PROMOTE_RET: the callee extends char/short/_Bool results to 32 bits
+   (GCC 6.2.1 ends such functions with signext/bmask and its callers use r0
+   as it is; vc4-tcc does the same in gfunc_return), so the caller does
+   not extend them again (tinycc #13) */
 
 #else /* !TARGET_DEFS_ONLY */
 
@@ -523,7 +525,7 @@ static void vc4_add_imm(int rd, int ra, int32_t v)
     else if (rd == ra && VC4_FITS_S(v, 16))
         vc4_alu32i16(VC4_ADD, rd, v);
     else
-        vc4_add48(rd, ra, v);
+        vc4_add_ri(rd, ra, v);
 }
 
 static void vc4_ldst(int sz, int rd, int base, int32_t off)
@@ -719,7 +721,7 @@ static int la_retarget(int r, int rv)
     switch (la.kind) {
     case LA_ALU: vc4_alu32(la.op, VC4_AL, rv, la.a, la.b); break;
     case LA_ALUI: vc4_alu32i(la.op, VC4_AL, rv, la.a, la.c); break;
-    case LA_ADD48: vc4_add48(rv, la.a, la.c); break;
+    case LA_ADD48: vc4_add_ri(rv, la.a, la.c); break;
     case LA_MOVI: vc4_mov_imm(rv, la.c); break;
     case LA_MOV: vc4_mov_reg(rv, la.a); break;
     case LA_LD: vc4_ldst(la.b, rv, la.a, la.c); break;
@@ -2171,7 +2173,7 @@ ST_FUNC void gen_opi(int op)
                 la_set(pos, r, LA_ALUI, vop, lr, 0, c);
             } else if (vop == VC4_ADD) {
                 int pos = ind;
-                vc4_add48(r, lr, c);
+                vc4_add_ri(r, lr, c);
                 la_set(pos, r, LA_ADD48, vop, lr, 0, c);
             } else {
                 vc4_mov_reg(r, lr);
