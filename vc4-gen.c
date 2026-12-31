@@ -753,6 +753,47 @@ static void lc_set_imm(int pos, int ra, int imm)
     lc.pos = pos, lc.end = ind, lc.ra = ra, lc.rb = -1, lc.imm = imm;
 }
 
+/* ---- single-bit tests ----
+   "r = src & (1 << n)" (and, or bmask r,1 for bit 0) right before a
+   compare of r with 0 for == or != becomes "btest src,n": the flags are
+   the same for eq/ne, and r is not needed after the compare (GCC's
+   btest; tinycc #13). lb remembers the last such instruction. */
+
+static struct { int pos, end, r, src, bit; } lb = { -1, -1 };
+
+static void lb_set(int pos, int r, int src, int vop, int32_t c)
+{
+    int n = 0;
+    if (vop == VC4_BMASK && c == 1)
+        n = 0;
+    else if (vop == VC4_AND && c && !(c & (c - 1)))
+        while ((uint32_t)c >> n != 1)
+            n++;
+    else
+        return;
+    lb.pos = pos, lb.end = ind, lb.r = r, lb.src = src, lb.bit = n;
+}
+
+/* the compare "r ==/!= 0" in place of the and that computed r: emit
+   btest on its source instead and return 1 */
+static int lb_btest(int op, int r)
+{
+    SValue *p;
+    if (lb.end != ind || lb.r != r || vc4_label_ind == ind || nocode_wanted
+        || (op != TOK_EQ && op != TOK_NE))
+        return 0;
+    for (p = vc4_vstack(); p < vtop - 1; p++)
+        if ((p->r & VT_VALMASK) == r || p->r2 == r)
+            return 0;
+    ind = lb.pos;
+    if (VC4_FAST(lb.src))
+        vc4_alu16i(VC4_BTEST, lb.src, lb.bit);
+    else
+        vc4_alu32i(VC4_BTEST, VC4_AL, 0, lb.src, lb.bit);
+    lb.end = la.end = lc.end = -1;
+    return 1;
+}
+
 ST_FUNC int vc4_loop_branch(int c)
 {
     int start, off, imm = 0, rd, rs;
@@ -2171,16 +2212,19 @@ ST_FUNC void gen_opi(int op)
                 int pos = ind;
                 vc4_alu32i(vop, VC4_AL, r, lr, c);
                 la_set(pos, r, LA_ALUI, vop, lr, 0, c);
+                lb_set(pos, r, lr, vop, c);
             } else if (vop == VC4_ADD) {
                 int pos = ind;
                 vc4_add_ri(r, lr, c);
                 la_set(pos, r, LA_ADD48, vop, lr, 0, c);
             } else {
+                int pos = ind;
                 vc4_mov_reg(r, lr);
                 if (VC4_FITS_S(c, 16))
                     vc4_alu32i16(vop, r, c);
                 else
                     vc4_alu48(vop, r, c);
+                lb_set(pos, r, lr, vop, c);
             }
             vtop[-1].r = r;
             vtop[-1].r2 = VT_CONST;
@@ -2206,6 +2250,8 @@ ST_FUNC void gen_opi(int op)
                 la_set(pos, r, LA_ALUI, nop, a, 0, n);
                 goto done;
             }
+            if (vop == VC4_CMP && c == 0 && lb_btest(op, r))
+                goto done;
             {
                 int pos = ind;
                 vc4_alu16i(vop, r, c);
@@ -2236,10 +2282,13 @@ ST_FUNC void gen_opi(int op)
             vswap();
             r = gv(RC_INT);
             vswap();
+            if (vop == VC4_CMP && c == 0 && lb_btest(op, r))
+                goto done;
             {
                 int pos = ind;
                 vc4_alu16i(vop, r, c);
                 la_set(pos, r, LA_ALUI, vop, r, 0, c);
+                lb_set(pos, r, r, vop, c);
             }
             goto done;
         }
@@ -2261,6 +2310,7 @@ ST_FUNC void gen_opi(int op)
                 vc4_alu48(vop, r, c);
             if (vop == VC4_CMP)
                 lc_set_imm(pos, r, c);
+            lb_set(pos, r, r, vop, c);
         }
         goto done;
     }
