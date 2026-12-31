@@ -1776,6 +1776,8 @@ ST_FUNC void vc4_scope_end(Sym *top, Sym *bottom);
 ST_FUNC int vc4_inc_regvar(int post, int d);
 ST_FUNC int vc4_loop_branch(int c);
 ST_FUNC SValue *vc4_vstack(void);
+ST_FUNC void vc4_save_regs(int n);
+ST_FUNC int vc4_keep_reg(SValue *p, SValue *end);
 ST_FUNC void vc4_inc_flush(void);
 ST_FUNC void vc4_vpop(void);
 ST_FUNC int vc4_indir_regvar(void);

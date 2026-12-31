@@ -1525,6 +1525,11 @@ ST_FUNC int get_reg(int rc)
         r = p->r & VT_VALMASK;
         if (r < VT_CONST && (reg_classes[r] & rc)) {
         save_found:
+#ifdef TCC_TARGET_VC4
+            /* to a callee-saved register (r8-r23) if one is free */
+            if (vc4_keep_reg(p, vtop))
+                return r;
+#endif
             save_reg(r);
             return r;
         }
@@ -6771,6 +6776,18 @@ static int is_cond_bool(SValue *sv)
     return 0;
 }
 
+/* the values below the condition must be in the same place after either
+   branch: VC4 moves them to callee-saved registers (r8-r23) that neither
+   branch allocates, instead of the frame */
+static void cond_save_regs(void)
+{
+#ifdef TCC_TARGET_VC4
+    vc4_save_regs(1);
+#else
+    save_regs(1);
+#endif
+}
+
 static void expr_cond(void)
 {
     int tt, u, r1, r2, rc, t1, t2, islv, c, g;
@@ -6785,7 +6802,7 @@ static void expr_cond(void)
         tt = 0;
         if (!g) {
             if (c < 0) {
-                save_regs(1);
+                cond_save_regs();
                 tt = gvtst(1, 0);
             } else {
                 vpop();
@@ -6793,7 +6810,7 @@ static void expr_cond(void)
         } else if (c < 0) {
             /* needed to avoid having different registers saved in
                each branch */
-            save_regs(1);
+            cond_save_regs();
             gv_dup();
             tt = gvtst(0, 0);
         }

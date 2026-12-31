@@ -99,7 +99,11 @@ in `rts`.
   after it (an argument evaluated before a later call, the left side of
   `a + f()`) moves to a free r8+ register instead of a frame slot, and
   argument registers are filled by moves instead of spills where they
-  are already in use.
+  are already in use. The same move replaces the frame slot when
+  `get_reg()` runs out of r0–r5 (a leaf keeps its first parameters in
+  r0–r3, leaving r4 and r5) and for the values below a `?:`, which must
+  be in the same place after either branch
+  ([#48](https://github.com/redox-rpi/tinycc/issues/48)).
 - *Leaf functions* (#16): the same scan notes whether the body may call
   (a name, `]` or a non-cast `)` before `(`; an initializer or compound
   literal; struct/union, `long long` or floating point types, also
@@ -140,7 +144,9 @@ in `rts`.
   longer reach go back to the longer form until nothing changes. Skipped
   for functions with inline asm, debug or coverage code or labels whose
   address is taken. The loop-end test also uses the `#imm` form. An
-  unconditional jump to the next instruction is dropped.
+  unconditional jump to the next instruction is dropped, and
+  `b<cc> X; b Y; X:` becomes `b<!cc> Y` when nothing else jumps to the
+  `b` (a `?:` whose first value needs no code, #48).
 - *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)):
   after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
   (nops before it, never run) when one of its tight loops sits badly in
