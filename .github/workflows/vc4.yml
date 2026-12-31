@@ -81,8 +81,8 @@ jobs:
       run: tests/vc4/abi-sim.sh "$P" "$E"
     - name: fat-sim
       run: tests/vc4/fat-sim.sh rof "$P" "$E"
-    - name: bootcode-build LINK=tcc
-      run: LINK=tcc tests/vc4/bootcode-build.sh rof "$P"
+    - name: bootcode-build LINK=tcc (sizes per file and function)
+      run: LINK=tcc FUNCS=15 tests/vc4/bootcode-build.sh rof "$P"
     - name: fb-sim (B3s)
       run: |
         git -C rof worktree add -q "$RUNNER_TEMP/rof-fb" "$FB_REV"
