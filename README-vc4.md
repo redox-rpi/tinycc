@@ -49,7 +49,10 @@ tests/vc4/fb-sim.sh /path/to/rpi-open-firmware /path/to/prefix/bin/vc4-elf- /pat
 ```
 
 The firmware checkouts and the toolchain are those pinned in
-`tests/vc4/ci/pins.sh`; the `vc4` workflow runs exactly these steps.
+`tests/vc4/ci/pins.sh`; the `vc4` workflow runs exactly these steps, and
+`abi-sim`, `fat-sim`, `bootcode-build` and `bs-sim` a second time with
+`TCCFLAGS=-O2`. `TCCFLAGS` passes flags to every vc4-tcc call of the
+`tests/vc4` scripts (and `csmith-diff.sh`).
 
 vc4emul comes from [redox-rpi/resim](https://github.com/redox-rpi/resim),
 our fork of resim, at the revision in `tests/vc4/ci/pins.sh`. The fork
@@ -95,11 +98,17 @@ reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
 ## Optimisations
 
+Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
+(or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
+flag) for the smallest. They differ in two places, marked below; every
+other optimisation makes code both smaller and faster and runs for both.
+
 What vc4-tcc does beyond TinyCC's usual code:
 - loops: the `for` increment and the loop condition are compiled after the
   body (tokens saved), the condition as "jump back if true"; a short
-  condition (up to 8 tokens) also at the top as the entry test, a longer
-  one is reached by a jump on entry. A lone `x++` increment becomes `++x`.
+  condition also at the top as the entry test (up to 8 tokens with `-O2`,
+  up to 3, enough for `i < n`, otherwise), a longer one is reached by a
+  jump on entry. A lone `x++` increment becomes `++x`.
   Expressions with `enum`, `struct`, `union` or `{` keep TCC's usual order
   (scope rules).
 - register variables: before a function is compiled, its body's tokens
@@ -131,6 +140,8 @@ What vc4-tcc does beyond TinyCC's usual code:
   4-byte `#simm16` form; `st rX,(r7+n)` directly followed by
   `ld rY,(r7+n)` becomes `mov rY,rX` or nothing.
 - `p[i]` for bytes: `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
+- loop placement, `-O2` only: a function with a tight loop that would sit
+  badly in the VPU's 32-byte fetch blocks moves by 2-30 bytes (#40).
 
 How far this is from GCC, and what could come next, is in
 [docs/vc4-optimisations.md](docs/vc4-optimisations.md) and

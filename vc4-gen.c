@@ -1964,7 +1964,8 @@ fail:
     tcc_free(sav);
 reset:
     nb_brs = 0;
-    if (nh)
+    /* only for speed (-O2 or higher): the gaps cost code (tinycc #14) */
+    if (nh && tcc_state->optimize >= 2)
         vc4_align_loops(head, tail, weight, nh, fn_start, ind);
     tcc_free(head);
     if (ind != end) {
