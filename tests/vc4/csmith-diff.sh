@@ -64,7 +64,7 @@ one() { # seed -> prints "<class> <seed>"
 	r=0; timeout "$timeout" "$d/host" > "$d/host.out" 2> /dev/null || r=$?
 	[ $r = 124 ] && { echo "timeout $s"; return; }
 	grep -q '^checksum = ' "$d/host.out" || { echo "host $s"; return; }
-	if ! "$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
+	if ! "$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
 		-I"$CSMITH_INC" $defs -w -c "$d/p.c" -o "$d/p.o" 2> "$d/tcc.err"; then
 		if grep -q 'not supported' "$d/tcc.err" && ! grep -q 'internal' "$d/tcc.err"; then
 			echo "unsupported $s"

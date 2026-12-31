@@ -78,10 +78,10 @@ gt=0 tt=0 g2t=0 objs=$(cd build && ls *.c.o *.S.o)
 for f in $files; do
 	case $f in
 	*.S)	src=$f obj=build/$f.o
-		"$tcc_dir/vc4-tcc" -B"$tcc_dir" -I. -I.. -I../vc4_include \
+		"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -I. -I.. -I../vc4_include \
 			-D__VIDEOCORE4__ -c "$f" -o "$out/$f-tcc.o" ;;
 	*)	src=$f.c obj=build/$f.c.o
-		"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" \
+		"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" \
 			-I"$newlib" -I. -I.. -I../vc4_include "${defs[@]}" \
 			-DBUILD_ID='"tcc"' -c "$src" -o "$out/$f-tcc.o" ;;
 	esac
@@ -127,7 +127,7 @@ tccobjs=$(for f in $files; do echo "$out/$f-tcc.o"; done | sort -t/ -k99 |
 	awk '/\/start\.S-tcc\.o$/ { print; next } { r = r $0 "\n" } END { printf "%s", r }')
 if [ "${LINK:-ld}" = tcc ]; then
 	[ -z "$objs" ] || { echo "LINK=tcc needs every file through TCC, left: $objs" >&2; exit 1; }
-	"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0x80000000 \
+	"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0x80000000 \
 		-Wl,--section-alignment=4 -Wl,--oformat=binary \
 		-Wl,-Map="$out/bootcode-tcc.map" -o "$out/bootcode-tcc.bin" $tccobjs
 	# linker.ld's checks, on the map

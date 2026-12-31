@@ -32,7 +32,7 @@ C
 cc -O1 -funsigned-char -w -o "$t/host" "$here/abi-test.c" "$t/host-main.c"
 "$t/host" > "$t/want"
 
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -I"$tcc_dir/include" -c "$here/abi-test.c" -o "$t/abi-tcc.o"
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -I"$tcc_dir/include" -c "$here/abi-test.c" -o "$t/abi-tcc.o"
 "${prefix}gcc" -O1 -fno-jump-tables -c "$here/abi-main.c" -o "$t/main.o"
 "${prefix}gcc" -O1 -fno-jump-tables -c "$here/sim-rt.c" -o "$t/rt.o"
 "${prefix}gcc" -T vc4-sim.ld "$t/main.o" "$t/rt.o" "$t/abi-tcc.o" -o "$t/abi.elf"
@@ -46,11 +46,11 @@ fi
 
 # the same with everything through vc4-tcc, linked by TCC's own linker
 newlib=$(dirname "$(dirname "$(command -v "${prefix}gcc")")")/vc4-elf/include
-tcc_cc() { "$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "$@"; }
+tcc_cc() { "$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "$@"; }
 for f in sim-crt.S abi-main.c sim-rt.c sim-libc.c; do
 	tcc_cc -c "$here/$f" -o "$t/$f-all.o"
 done
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0 \
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0 \
 	-Wl,--section-alignment=4 -Wl,--oformat=binary -o "$t/abi-all.bin" \
 	"$t/sim-crt.S-all.o" "$t/abi-main.c-all.o" "$t/abi-tcc.o" \
 	"$t/sim-rt.c-all.o" "$t/sim-libc.c-all.o"

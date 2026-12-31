@@ -93,3 +93,10 @@ jobs:
         tests/vc4/boot-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"
     - name: bs-sim (boot screen, #44)
       run: BENCH=1 tests/vc4/bs-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"
+    - name: -O2, the speed goal (#14)
+      run: |
+        export TCCFLAGS=-O2
+        tests/vc4/abi-sim.sh "$P" "$E"
+        BENCH=1 tests/vc4/fat-sim.sh rof "$P" "$E"
+        LINK=tcc GCC_O2=0 tests/vc4/bootcode-build.sh rof "$P"
+        BENCH=1 tests/vc4/bs-sim.sh "$RUNNER_TEMP/rof-gm" "$P" "$E"

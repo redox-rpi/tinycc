@@ -29,7 +29,7 @@ for f in "$bc/tests/bootscreen-sim-main.c" "$bc/hvs.c" "$bc/printf.c" "$bc/boots
 	"${prefix}gcc" "${cflags[@]}" -c "$f" -o "$t/$(basename "$f" .c).o"
 done
 mv "$t/bootscreen.o" "$t/bs-gcc.o"
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "${defs[@]}" \
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" "${defs[@]}" \
 	-I"$bc" -I"$fw" -I"$fw/vc4_include" -c "$bc/bootscreen.c" -o "$t/bs-tcc.o"
 fail=0
 for c in gcc tcc; do
