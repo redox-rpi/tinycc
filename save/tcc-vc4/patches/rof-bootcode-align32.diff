@@ -1,0 +1,41 @@
+diff --git a/bootcode/bootscreen.c b/bootcode/bootscreen.c
+index 04dca35..376cc8a 100644
+--- a/bootcode/bootscreen.c
++++ b/bootcode/bootscreen.c
+@@ -55,8 +55,8 @@
+ #define C_EMPTY 0x3186u  /* 303030: the bar still to go */
+ #define C_BAR 0xfc00u    /* ff8000 */
+ 
+-static char g_title[BS_TITLE_MAX + 1] = BS_TITLE;
+-static char g_line[BS_LINES][BS_LINE_MAX + 1];
++static char __attribute__((aligned(32))) g_title[BS_TITLE_MAX + 1] = BS_TITLE;
++static char __attribute__((aligned(32))) g_line[BS_LINES][BS_LINE_MAX + 1];
+ static bool g_fail[BS_LINES];
+ static uint32_t g_nline, g_pct;
+ static bool g_on;
+diff --git a/bootcode/font8x16.h b/bootcode/font8x16.h
+index 0d4b44d..5a62ec7 100644
+--- a/bootcode/font8x16.h
++++ b/bootcode/font8x16.h
+@@ -11,7 +11,7 @@
+ #define FONT_H 16u
+ #define FONT_FIRST 32u
+ #define FONT_LAST 126u
+-static const uint8_t g_font[(FONT_LAST - FONT_FIRST + 1) * FONT_H] = {
++static const uint8_t __attribute__((aligned(32))) g_font[(FONT_LAST - FONT_FIRST + 1) * FONT_H] = {
+ 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* space */
+ 	0x00, 0x00, 0x18, 0x3c, 0x3c, 0x3c, 0x18, 0x18, 0x18, 0x00, 0x18, 0x18, 0x00, 0x00, 0x00, 0x00, /* '!' */
+ 	0x00, 0x66, 0x66, 0x66, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* '"' */
+diff --git a/bootcode/hdmi.c b/bootcode/hdmi.c
+index c9c2eb4..5d1a496 100644
+--- a/bootcode/hdmi.c
++++ b/bootcode/hdmi.c
+@@ -115,7 +115,7 @@
+ #define XCM_MASH1 (1u << 9)
+ #define XCM_LOCK_H 0x1000u    /* CM_LOCK FLOCKH on the BCM2835/7 */
+ 
+-bool g_hdmi_log = MONITOR;
++bool g_hdmi_log = false; /* diagnosis tinycc #14: no UART output in bs timing */
+ #define HLOG(...)                       \
+ 	do {                            \
+ 		if (g_hdmi_log)         \
