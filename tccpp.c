@@ -1222,6 +1222,28 @@ static inline void tok_get(int *t, const int **pp, CValue *cv)
     *pp = p;
 }
 
+/* the tokens of a token string up to its end (0 or TOK_EOF), line
+   numbers left out: at most max into t[] and cv[]; returns how many, or
+   -1 if there are more */
+ST_FUNC int tok_str_tokens(TokenString *s, int *t, CValue *cv, int max)
+{
+    const int *p = s->str, *e = p ? p + s->len : p;
+    int n = 0, x;
+    CValue c;
+
+    while (p < e && *p && *p != TOK_EOF) {
+        tok_get(&x, &p, &c);
+        if (x == TOK_LINENUM)
+            continue;
+        if (!TOK_HAS_VALUE(x))
+            x &= ~SYM_FIELD;   /* the 'nosubst' marker, as next() */
+        if (n == max)
+            return -1;
+        t[n] = x, cv[n] = c, n++;
+    }
+    return n;
+}
+
 #if 0
 # define TOK_GET(t,p,c) tok_get(t,p,c)
 #else
