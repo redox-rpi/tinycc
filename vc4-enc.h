@@ -102,6 +102,12 @@ static inline void vc4_alu16i(int op, int rd, int imm)
     VC4_EMIT16(0x6000 | vc4_op4[op] << 9 | imm << 4 | rd);
 }
 
+/* ld/st rd, (sp + off), off 0..124 in steps of 4 (rd in r0..r15) */
+static inline void vc4_ldst16_sp(int is_store, int rd, int off)
+{
+    VC4_EMIT16((is_store ? 0x0600 : 0x0400) | (off >> 2) << 4 | rd);
+}
+
 /* ld/st rd, (ra)  (rd, ra in r0..r15) */
 static inline void vc4_ldst16(int sz, int rd, int ra)
 {

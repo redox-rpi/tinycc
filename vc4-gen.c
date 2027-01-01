@@ -532,7 +532,10 @@ static void vc4_ldst(int sz, int rd, int base, int32_t off)
 {
     if (base == FP)
         fp_used = 1;
-    if (off == 0 && VC4_FAST(rd) && VC4_FAST(base))
+    if ((sz == VC4_LD || sz == VC4_ST) && base == VC4_SP && VC4_FAST(rd)
+        && off >= 0 && off <= 124 && !(off & 3))
+        vc4_ldst16_sp(sz == VC4_ST, rd, off);
+    else if (off == 0 && VC4_FAST(rd) && VC4_FAST(base))
         vc4_ldst16(sz, rd, base);
     else if ((sz == VC4_LD || sz == VC4_ST) && VC4_FAST(rd) && VC4_FAST(base)
              && off >= 0 && off <= 60 && !(off & 3))
