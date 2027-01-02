@@ -5739,7 +5739,7 @@ static void parse_atomic(int atok)
     if (t == VT_BYTE || t == VT_SHORT || t == VT_BOOL) {
 #ifdef PROMOTE_RET
         vtop->r |= BFVAL(VT_MUSTCAST, 1);
-#else
+#elif !defined TCC_TARGET_VC4
         vtop->type.t = VT_INT;
 #endif
     }
@@ -6544,8 +6544,11 @@ special_math_val:
                 if (t == VT_BYTE || t == VT_SHORT || t == VT_BOOL) {
 #ifdef PROMOTE_RET
                     vtop->r |= BFVAL(VT_MUSTCAST, 1);
-#else
+#elif !defined TCC_TARGET_VC4
                     vtop->type.t = VT_INT;
+#else
+                    /* VC4: the callee extended the value (vc4-gen.c), so it
+                       keeps its type: a _Bool stays 0/1 without a compare */
 #endif
                 }
             }
@@ -7392,8 +7395,11 @@ static int loop_save_expr(TokenString **s1, TokenString **s2, int end)
 /* loop_save_expr() returns the number of tokens, or -1 for an expression
    that must be compiled in TCC's usual order. A condition up to this many
    tokens is compiled twice (entry test and end test); a longer one only at
-   the end, reached by a jump on entry. */
-#define LOOP_DUP_TOKENS 8
+   the end, reached by a jump on entry. Up to 3 tokens, enough for
+   "i < n", for -Os and -O2 alike (tinycc #14: 8 tokens cost about 170
+   bytes of the firmware for 0.05 % fewer instructions in resim, and
+   nothing measurable on the Pi). */
+#define LOOP_DUP_TOKENS 3
 
 /* the body's start: a jump target (from the test at the end) that is
    only reached through the entry test, so unlike gind() it leaves code
@@ -7415,6 +7421,271 @@ static void loop_expr(TokenString *s)
     gexpr();
     if (tok != TOK_EOF)
         expect("')'");
+    end_macro();
+    next();
+}
+
+/* Complete unrolling, -O2 only (tinycc #14). A for loop
+       for (k = C0; k OP C1; INC) BODY     (or "(k OP C1)")
+   with k an integer variable (int, short, char, signed or not; not
+   volatile), C0 and C1 constants >= 0, OP one of < <= != > >=, INC one of
+   ++k --k k++ k-- k += C k -= C, that runs at most LOOP_UNROLL_MAX times,
+   becomes BODY that many times, k in each copy replaced by its value
+   then; if k was not declared in the loop head it gets its final value.
+   The body's tokens are read ahead (as the loop condition's already are)
+   and given back to the parser when the loop is not unrolled: then the
+   body has break, continue, goto, a label or case, a static, inline asm,
+   changes or takes the address of k (or may declare a k), or is too long
+   (LOOP_UNROLL_TOKENS over all copies). */
+#define LOOP_UNROLL_MAX 8
+#define LOOP_UNROLL_TOKENS 192
+#define LOOP_TOKS 192
+
+typedef struct LoopUnroll {
+    int ok, id, decl, n, uns, bits;
+    long long start, v[LOOP_UNROLL_MAX + 1];
+} LoopUnroll;
+
+static int loop_const(int t, CValue *cv, long long *v)
+{
+    if (t == TOK_CINT)
+        *v = (int)cv->i;
+    else if (t == TOK_CUINT)
+        *v = (unsigned)cv->i;
+    else
+        return 0;
+    return *v >= 0;
+}
+
+/* the init expression: [declaration] k = C0 */
+static void loop_unroll_init(TokenString *s, LoopUnroll *u)
+{
+    int t[8], i, n;
+    CValue cv[8];
+
+    u->ok = 0;
+    n = tok_str_tokens(s, t, cv, 8);
+    if (n < 3 || t[n - 3] < TOK_UIDENT || t[n - 2] != '='
+        || !loop_const(t[n - 1], &cv[n - 1], &u->start))
+        return;
+    for (i = 0; i < n - 3; i++)
+        if (t[i] == ',' || t[i] == '=' || t[i] == '(' || t[i] == '['
+            || t[i] == '*')
+            return;
+    u->id = t[n - 3];
+    u->decl = n > 3;
+    u->ok = 1;
+}
+
+/* the condition and increment, k's type, and the values of k */
+static void loop_unroll_head(TokenString *c, TokenString *inc, LoopUnroll *u)
+{
+    int t[5], n, op, bits;
+    long long lim, step, x;
+    CValue cv[5];
+    Sym *s;
+
+    if (!u->ok)
+        return;
+    u->ok = 0;
+    n = tok_str_tokens(c, t, cv, 5);
+    if (n == 5 && t[0] == '(' && t[4] == ')') {   /* (k < C1) */
+        memmove(t, t + 1, 3 * sizeof *t);
+        memmove(cv, cv + 1, 3 * sizeof *cv);
+        n = 3;
+    }
+    if (n != 3 || t[0] != u->id || !loop_const(t[2], &cv[2], &lim))
+        return;
+    op = t[1];
+    if (op != TOK_LT && op != TOK_LE && op != TOK_NE && op != TOK_GT
+        && op != TOK_GE)
+        return;
+    n = tok_str_tokens(inc, t, cv, 5);
+    if (n == 2 && (t[0] == TOK_INC || t[0] == TOK_DEC) && t[1] == u->id)
+        step = t[0] == TOK_INC ? 1 : -1;
+    else if (n == 3 && t[0] == u->id && (t[1] == TOK_A_ADD || t[1] == TOK_A_SUB)
+             && loop_const(t[2], &cv[2], &step) && step > 0)
+        step = t[1] == TOK_A_ADD ? step : -step;
+    else
+        return;
+    s = sym_find(u->id);
+    if (!s || (s->type.t & (VT_VOLATILE | VT_STATIC | VT_EXTERN | VT_ARRAY))
+        || ((s->r & VT_VALMASK) != VT_LOCAL && (s->r & VT_VALMASK) >= VT_CONST)
+        || (s->r & VT_LVAL) == 0)
+        return;
+    switch (s->type.t & VT_BTYPE) {
+    case VT_INT: bits = 32; break;
+    case VT_SHORT: bits = 16; break;
+    case VT_BYTE: bits = 8; break;
+    default: return;
+    }
+    u->uns = (s->type.t & VT_UNSIGNED) != 0;
+    u->bits = bits;
+    if (u->uns ? u->start >> bits : u->start >> (bits - 1))
+        return;   /* C0 does not fit */
+    for (x = u->start, u->n = 0; ; ) {
+        if (!(op == TOK_LT ? x < lim : op == TOK_LE ? x <= lim
+              : op == TOK_NE ? x != lim : op == TOK_GT ? x > lim : x >= lim))
+            break;
+        if (u->n == LOOP_UNROLL_MAX)
+            return;
+        u->v[u->n++] = x;
+        x += step;
+        if (u->uns)
+            x &= (1LL << bits) - 1;
+        else if (x >= 1LL << (bits - 1) || x < -(1LL << (bits - 1)))
+            return;   /* signed overflow */
+    }
+    u->v[u->n] = x;
+    u->ok = u->n > 0;
+}
+
+/* read the body ahead: a {...} block, or a statement up to its ';' that
+   has no if, for, while, do or switch. NULL, with nothing read, if the
+   body is of another kind; else the tokens, and *whole is 0 if they are
+   only the start of the body (too long, or a statement of another kind) */
+static TokenString *loop_body_read(int *whole)
+{
+    TokenString *s;
+    int level = 0, n = 0, brace = tok == '{', last;
+
+    *whole = 0;
+    if (!brace && (tok < TOK_UIDENT && tok >= TOK_IDENT))
+        return NULL;   /* if, for, while, ... and other keywords */
+    s = tok_str_alloc();
+    for (;;) {
+        if (tok == TOK_EOF)
+            break;
+        if (!brace && level == 0 && tok >= TOK_IDENT && tok < TOK_UIDENT
+            && (tok == TOK_IF || tok == TOK_FOR || tok == TOK_WHILE
+                || tok == TOK_DO || tok == TOK_SWITCH))
+            break;
+        if (++n > LOOP_TOKS)
+            break;
+        if (tok == '(' || tok == '[' || tok == '{')
+            level++;
+        else if (tok == ')' || tok == ']' || tok == '}')
+            level--;
+        last = tok;
+        tok_str_add_tok(s);
+        next();
+        if (level == 0 && (brace || last == ';')) {
+            *whole = 1;
+            break;
+        }
+    }
+    return s;
+}
+
+/* give tokens read ahead back to the parser */
+static void loop_body_back(TokenString *s)
+{
+    if (tok != TOK_EOF)
+        tok_str_add_tok(s);
+    tok_str_add(s, 0);
+    begin_macro(s, 1);
+    next();
+}
+
+/* the body allows unrolling */
+static int loop_body_ok(TokenString *s, LoopUnroll *u)
+{
+    int *t, n, i, q = 0, ok = 0, p, x;
+    CValue *cv;
+
+    t = tcc_malloc(LOOP_TOKS * (sizeof *t + sizeof *cv));
+    cv = (CValue *)(t + LOOP_TOKS);
+    n = tok_str_tokens(s, t, cv, LOOP_TOKS);
+    if (n < 0 || n * u->n > LOOP_UNROLL_TOKENS)
+        goto done;
+    for (i = 0; i < n; i++) {
+        x = t[i];
+        if (x == TOK_BREAK || x == TOK_CONTINUE || x == TOK_GOTO
+            || x == TOK_STATIC || x == TOK_CASE || x == TOK_DEFAULT
+            || x == TOK_ASM1 || x == TOK_ASM2 || x == TOK_ASM3
+            || x == TOK_LABEL
+            /* an inner loop: its own iterations dominate, unrolling the
+               outer one only copies it and costs bytes (tinycc #14) */
+            || x == TOK_FOR || x == TOK_WHILE || x == TOK_DO)
+            goto done;
+        if (x == '?')
+            q++;
+        else if (x == ':' && --q < 0)
+            goto done;   /* a label */
+        if (x != u->id)
+            continue;
+        p = i ? t[i - 1] : 0;
+        if (p == '.' || p == TOK_ARROW)
+            continue;   /* a member of that name */
+        x = i + 1 < n ? t[i + 1] : 0;
+        if (p == '&' || p == TOK_INC || p == TOK_DEC
+            || x == TOK_INC || x == TOK_DEC || x == '='
+            || (x >= TOK_A_ADD && x <= TOK_A_SAR)
+            || (p >= TOK_IDENT && p != TOK_RETURN && p != TOK_SIZEOF))
+            goto done;   /* changed, address taken, or "T k" declared */
+        if (p == '*' && i >= 2 && (x == ';' || x == ',' || x == '[' || x == '=')) {
+            /* "T *k": a declaration if T is a type at a statement start */
+            p = t[i - 2];
+            if ((p >= TOK_IDENT && p < TOK_UIDENT)
+                || (p >= TOK_UIDENT && (i == 2 || t[i - 3] == ';'
+                                        || t[i - 3] == '{' || t[i - 3] == '}')))
+                goto done;
+        }
+    }
+    ok = 1;
+done:
+    tcc_free(t);
+    return ok;
+}
+
+/* k = its value after the loop */
+static void loop_set_final(LoopUnroll *u)
+{
+    TokenString *c = tok_str_alloc();
+    int t0 = tok;
+    CValue c0 = tokc;
+
+    tok = u->id;
+    tok_str_add_tok(c);
+    tok = '=';
+    tok_str_add_tok(c);
+    tok = u->uns && u->bits == 32 ? TOK_CUINT : TOK_CINT;
+    tokc.i = u->v[u->n];
+    tok_str_add_tok(c);
+    tok_str_add(c, TOK_EOF);
+    tok = t0, tokc = c0;
+    loop_expr(c);
+    vpop();
+}
+
+/* one copy of the body, k replaced by v */
+static void loop_body_copy(TokenString *s, LoopUnroll *u, long long v)
+{
+    TokenString *c = tok_str_alloc();
+    int *t, n, i, t0 = tok;
+    CValue *cv, c0 = tokc;
+
+    t = tcc_malloc(LOOP_TOKS * (sizeof *t + sizeof *cv));
+    cv = (CValue *)(t + LOOP_TOKS);
+    n = tok_str_tokens(s, t, cv, LOOP_TOKS);
+    for (i = 0; i < n; i++) {
+        tok = t[i], tokc = cv[i];
+        if (tok == u->id && !(i && (t[i - 1] == '.' || t[i - 1] == TOK_ARROW))) {
+            /* an unsigned int k stays unsigned; smaller types become int */
+            tok = u->uns && u->bits == 32 ? TOK_CUINT : TOK_CINT;
+            tokc.i = v;
+        }
+        tok_str_add_tok(c);
+    }
+    tok = t0, tokc = c0;
+    tcc_free(t);
+    tok_str_add(c, TOK_EOF);
+    unget_tok(0);
+    begin_macro(c, 1);
+    next();
+    block(0);
+    if (tok != TOK_EOF)
+        expect("end of the loop body");
     end_macro();
     next();
 }
@@ -7630,10 +7901,33 @@ again:
         skip(';');
 
     } else if (t == TOK_FOR) {
+#if defined TCC_TARGET_VC4 || defined TCC_LOOP_ROTATE
+        LoopUnroll lu;
+        lu.ok = 0;
+#endif
         new_scope(&o);
 
         skip('(');
         if (tok != ';') {
+#if defined TCC_TARGET_VC4 || defined TCC_LOOP_ROTATE
+            if (tcc_state->optimize >= 2) {
+                /* read the init ahead for unrolling, then compile it */
+                TokenString *ini;
+                loop_save_expr(&ini, NULL, ';');
+                loop_unroll_init(ini, &lu);
+                unget_tok(0);
+                begin_macro(ini, 1);
+                next();
+                if (!decl(VT_JMP)) {
+                    gexpr();
+                    vpop();
+                }
+                if (tok != TOK_EOF)
+                    expect("';'");
+                end_macro();
+                next();
+            } else
+#endif
             /* c99 for-loop init decl? */
             if (!decl(VT_JMP)) {
                 /* no, regular for-loop init expr */
@@ -7645,14 +7939,33 @@ again:
         a = b = 0;
 #if defined TCC_TARGET_VC4 || defined TCC_LOOP_ROTATE
         {
-            TokenString *c1 = NULL, *c2 = NULL, *inc = NULL;
-            int nc = 0, ni = 0, e = 0;
+            TokenString *c1 = NULL, *c2 = NULL, *inc = NULL, *body;
+            int nc = 0, ni = 0, e = 0, whole, k;
             if (tok != ';')
                 nc = loop_save_expr(&c1, &c2, ';');
             skip(';');
             if (tok != ')')
                 ni = loop_save_expr(&inc, NULL, ')');
             skip(')');
+            if (lu.ok && nc > 0 && ni > 0)
+                loop_unroll_head(c1, inc, &lu);
+            else
+                lu.ok = 0;
+            if (lu.ok && (body = loop_body_read(&whole)) != NULL) {
+                if (whole && loop_body_ok(body, &lu)) {
+                    for (k = 0; k < lu.n; k++)
+                        loop_body_copy(body, &lu, lu.v[k]);
+                    tok_str_free(body);
+                    tok_str_free(c1);
+                    tok_str_free(c2);
+                    tok_str_free(inc);
+                    if (!lu.decl)
+                        loop_set_final(&lu);   /* k = its final value */
+                    d = 0;
+                    goto for_done;
+                }
+                loop_body_back(body);
+            }
             if (nc < 0 || ni < 0) {
                 /* TCC's usual order, from the saved tokens */
                 c = d = gind();
@@ -7715,6 +8028,9 @@ again:
         skip(')');
         lblock(&a, &b);
         gjmp_addr(d);
+#endif
+#if defined TCC_TARGET_VC4 || defined TCC_LOOP_ROTATE
+    for_done:
 #endif
         gsym_addr(b, d);
         gsym(a);

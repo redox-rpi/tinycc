@@ -167,6 +167,17 @@ int main(int argc, char **argv)
     T(1, vc4_alu48(VC4_OR, 17, 0x80000000), "or r17,0x80000000");
     T(1, vc4_add48(5, 6, 0x12345678), "add r5,r6,0x12345678");
     T(1, vc4_add48(VC4_SP, VC4_SP, 0xffff0000), "add sp,sp,0xffff0000");
+    /* gas picks "add rd,ra,imm6 << n" where the value allows (also 4
+       bytes), so these use values it cannot shift */
+    T(1, vc4_add32i16(1, 7, 252), "add r1,r7,252");
+    T(1, vc4_ldst16_sp(1, 1, 0), "st r1,(sp)");
+    T(1, vc4_ldst16_sp(1, 15, 124), "st r15,(sp+0x7c)");
+    T(1, vc4_ldst16_sp(0, 2, 8), "ld r2,(sp+0x8)");
+    T(1, vc4_ldst16_sp(0, 0, 60), "ld r0,(sp+0x3c)");
+    T(1, vc4_add32i16(7, VC4_SP, -63), "add r7,sp,-63");
+    T(1, vc4_add32i16(VC4_SP, 7, 63), "add sp,r7,63");
+    T(1, vc4_add32i16(10, VC4_SP, 32767), "add r10,sp,32767");
+    T(1, vc4_add32i16(1, 7, -32768), "add r1,r7,-32768");
     for (i = 0; i < (int)(sizeof offs27 / sizeof *offs27); i++) {
         T(offs27[i] > 0, vc4_ldst48(VC4_LD, 1, 7, offs27[i]), "ld r1,(r7+%d)", offs27[i]);
         T(0, vc4_ldst48(VC4_STB, 9, 25, offs27[i]), "stb r9,(sp+%d)", offs27[i]);

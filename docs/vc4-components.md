@@ -68,6 +68,24 @@ dropped at the end of the function and the epilogue does not restore sp.
 A leaf function with nothing to save has no `stm`/`ldm` at all and ends
 in `rts`.
 
+**Goals** ([#14](https://github.com/redox-rpi/tinycc/issues/14)):
+`-O2` or higher (`tcc_state->optimize >= 2`) chooses speed, anything
+else size. Only complete unrolling depends on it; the other
+optimisations below make code smaller and faster at once and run for
+both. Loop placement is off for both (`-DVC4_LOOP_PLACEMENT=1` builds it
+in): on the Pi `-O2` with it was 0.7 % slower in `bs` than `-Os` without
+it and not faster elsewhere (pi-tests 1385, 1387). A longer duplicated
+loop entry test for `-O2` (8 tokens) was dropped too: about 170 bytes for
+0.05 % fewer instructions in resim.
+
+On the Pi `-O2` is not yet faster than `-Os`, so `-Os` stays the
+default. In `fb` and `fl` the two builds are as fast as each other
+(pi-tests 1385, 1387). `bs` is 0.7–1.1 % slower with every `-O2` build
+so far (pi-tests 1390–1397), even with `bootscreen.c` the same code at
+the same addresses, without UART output in the timing, with the data
+moved as `-O2` moves it, and with the boot screen's data aligned to 32
+bytes. The cause was not found; the hunt stopped there (#14).
+
 **Optimisations** (all inside the backend unless noted):
 - *Register variables* (#16). Before a function is compiled, `tccgen.c`
   scans its tokens once and weights each name by use (×8 per loop level).
@@ -117,6 +135,23 @@ in `rts`.
   stops the compile with an internal error, never wrong code.
 - *Loop rotation* (`tccgen.c`): the loop condition is compiled after the
   body as "jump back if true", so one jump per iteration instead of three.
+  A condition of up to 3 tokens (`i < n`) is also compiled at the top
+  as the entry test; a longer one is reached by a jump on entry (#14).
+- *Complete unrolling* (`tccgen.c`, `-O2` only, #14): a loop
+  `for (k = C0; k OP C1; INC)` with an integer variable `k`, constants
+  C0 and C1, OP one of `< <= != > >=` and INC `++k`, `--k`, `k += C`
+  or `k -= C` that runs at most 8 times becomes its body that many
+  times, `k` replaced by its value in each copy (a constant, which the
+  backend folds: `a[k]` becomes `ld r,(rp+off)`), at most 192 body tokens
+  over all copies. The init is read ahead and then compiled, the body is
+  read ahead (a `{...}` block, or a statement up to its `;` with no
+  `if`/`for`/`while`/`do`/`switch`) and given back to the parser when
+  the loop stays a loop: `break`, `continue`, `goto`, labels, `case`,
+  `static`, inline asm, an inner loop (its iterations dominate, so
+  unrolling the outer one only adds bytes), `k` changed, `&k` or a possible declaration of
+  `k` in the body. `k` gets its final value after the copies unless the
+  loop head declared it. The firmware's `crc32` bit loop becomes eight
+  copies of its 4 instructions (fb-sim: 15.6 % fewer instructions).
 - *Fused loop branch:* `add rd,#i; cmp rd,rs; b<cc> top` at the end of a
   loop becomes one `addcmpb<cc> rd,#i,rs,top`, as GCC does.
 - *Retargeting:* a value stored into a register variable is computed
@@ -147,8 +182,8 @@ in `rts`.
   unconditional jump to the next instruction is dropped, and
   `b<cc> X; b Y; X:` becomes `b<!cc> Y` when nothing else jumps to the
   `b` (a `?:` whose first value needs no code, #48).
-- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)):
-  after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
+- *Loop placement* ([#40](https://github.com/redox-rpi/tinycc/issues/40)),
+  off unless built with `-DVC4_LOOP_PLACEMENT=1` (#14): after relaxation, `vc4_align_loops` moves a function by 2–30 bytes
   (nops before it, never run) when one of its tight loops sits badly in
   the VPU's 32-byte fetch blocks. A tight loop is innermost, at most 32
   bytes, has no call and no access to a fixed address (hardware polling).
@@ -211,7 +246,8 @@ define (list in `README-vc4.md`):
   `__attribute__((section))` on a prototype also applies to the
   definition, as in GCC.
 - `tccasm.c`: `.irp`, `.incbin`; `.align N` means 2^N bytes for VC4.
-- `tccpp.c`: `#` starts an immediate in VC4 assembly; `tok_macro_top()`.
+- `tccpp.c`: `#` starts an immediate in VC4 assembly; `tok_macro_top()`;
+  `tok_str_tokens()` reads a token string's tokens (loop unrolling).
 - `tccelf.c`: `-Wl,-Map=FILE` writes section and symbol addresses.
 
 ## The simulator: resim (vc4emul)

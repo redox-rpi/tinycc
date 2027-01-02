@@ -43,7 +43,7 @@ cc -O1 -w -DFB_HOST -o "$t/host" "$t/fb.c" "$here/fb-sim-main.c"
 "$t/host" > "$t/want"
 grep -q '^fb ok ' "$t/want"
 
-"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
+"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" -I"$newlib" \
 	-c "$t/fb.c" -o "$t/fb-tcc.o"
 "${prefix}gcc" -std=c11 -Os -ffreestanding -fno-builtin -fno-jump-tables \
 	-c "$t/fb.c" -o "$t/fb-gcc.o"

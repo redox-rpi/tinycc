@@ -19,6 +19,9 @@
 #   KEEP=dir          keep bootcode-tcc.{elf,bin}, the TCC objects and the
 #                     GCC images bootcode-gcc-Os.bin, bootcode-gcc-O2.bin there
 #   GCC_O2=0          skip the GCC -O2 build
+#   FUNCS=n           also list the n functions where vc4-tcc's code is
+#                     largest against GCC -Os (bytes and factor; "-" in
+#                     the GCC column: GCC inlined or dropped the function)
 #   MONITOR=0         the release build instead of the monitor build
 #   ROF_MAKE="..."    more make variables for bootcode/, e.g. "BOOT=1 HDMI=1"
 #                     (with MONITOR=0: the boot build with diag.c, #66)
@@ -75,10 +78,10 @@ gt=0 tt=0 g2t=0 objs=$(cd build && ls *.c.o *.S.o)
 for f in $files; do
 	case $f in
 	*.S)	src=$f obj=build/$f.o
-		"$tcc_dir/vc4-tcc" -B"$tcc_dir" -I. -I.. -I../vc4_include \
+		"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -I. -I.. -I../vc4_include \
 			-D__VIDEOCORE4__ -c "$f" -o "$out/$f-tcc.o" ;;
 	*)	src=$f.c obj=build/$f.c.o
-		"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" \
+		"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdinc -I"$tcc_dir/include" \
 			-I"$newlib" -I. -I.. -I../vc4_include "${defs[@]}" \
 			-DBUILD_ID='"tcc"' -c "$src" -o "$out/$f-tcc.o" ;;
 	esac
@@ -92,12 +95,39 @@ done
 awk -v g="$gt" -v t="$tt" -v g2="$g2t" \
 	'BEGIN { printf "%-10s %8d %8d %6.2f %8d %6.2f\n", "total", g, t, t / g, g2, g2 ? t / g2 : 0 }'
 
+# per function: code symbols (t/T) with their sizes, TCC against GCC -Os.
+# A function GCC has no symbol for was inlined into its callers (or
+# dropped); those are summed apart, since their code is in other rows.
+if [ "${FUNCS:-0}" -gt 0 ]; then
+	funcs() { "${prefix}nm" -S -t d "$1" | awk -v f="$2" '$3 ~ /^[tT]$/ && NF == 4 { print f, $4, $2 + 0 }'; }
+	for f in $files; do
+		case $f in *.S) continue ;; esac
+		funcs "build/$f.c.o" "$f" | sed 's/^/G /'
+		funcs "$out/$f-tcc.o" "$f" | sed 's/^/T /'
+	done > "$out/funcs"
+	echo
+	echo "$FUNCS functions with the largest TCC - GCC -Os difference"
+	printf '%-10s %-24s %8s %8s %6s %7s\n' file function "GCC -Os" TCC factor diff
+	awk '{ k = $2 " " $3; if ($1 == "G") g[k] = $4; else t[k] = $4 }
+	     END { for (k in t) if (k in g) print t[k] - g[k], k, g[k], t[k] }' "$out/funcs" |
+		sort -k1,1nr | head -n "$FUNCS" |
+		awk '{ printf "%-10s %-24s %8d %8d %6.2f %+7d\n", $2, $3, $4, $5, $5 / $4, $1 }'
+	echo
+	echo "inlined or dropped by GCC -Os, kept as functions by TCC (largest $FUNCS)"
+	awk '{ k = $2 " " $3; if ($1 == "G") g[k] = $4; else t[k] = $4 }
+	     END { for (k in t) if (!(k in g)) print t[k], k }' "$out/funcs" |
+		sort -k1,1nr | awk -v n="$FUNCS" '
+		NR <= n { printf "%-10s %-24s %8d\n", $2, $3, $1 }
+		{ c++; b += $1 }
+		END { printf "%d functions, %d bytes in TCC\n", c, b }'
+fi
+
 # start.S first: its code is the image's first bytes
 tccobjs=$(for f in $files; do echo "$out/$f-tcc.o"; done | sort -t/ -k99 |
 	awk '/\/start\.S-tcc\.o$/ { print; next } { r = r $0 "\n" } END { printf "%s", r }')
 if [ "${LINK:-ld}" = tcc ]; then
 	[ -z "$objs" ] || { echo "LINK=tcc needs every file through TCC, left: $objs" >&2; exit 1; }
-	"$tcc_dir/vc4-tcc" -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0x80000000 \
+	"$tcc_dir/vc4-tcc" ${TCCFLAGS-} -B"$tcc_dir" -nostdlib -static -Wl,-Ttext=0x80000000 \
 		-Wl,--section-alignment=4 -Wl,--oformat=binary \
 		-Wl,-Map="$out/bootcode-tcc.map" -o "$out/bootcode-tcc.bin" $tccobjs
 	# linker.ld's checks, on the map

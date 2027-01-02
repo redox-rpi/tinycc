@@ -49,7 +49,10 @@ tests/vc4/fb-sim.sh /path/to/rpi-open-firmware /path/to/prefix/bin/vc4-elf- /pat
 ```
 
 The firmware checkouts and the toolchain are those pinned in
-`tests/vc4/ci/pins.sh`; the `vc4` workflow runs exactly these steps.
+`tests/vc4/ci/pins.sh`; the `vc4` workflow runs exactly these steps, and
+`abi-sim`, `fat-sim`, `bootcode-build` and `bs-sim` a second time with
+`TCCFLAGS=-O2`. `TCCFLAGS` passes flags to every vc4-tcc call of the
+`tests/vc4` scripts (and `csmith-diff.sh`).
 
 vc4emul comes from [redox-rpi/resim](https://github.com/redox-rpi/resim),
 our fork of resim, at the revision in `tests/vc4/ci/pins.sh`. The fork
@@ -95,11 +98,19 @@ reduced by hand with `csmith-reduce.sh` into an issue and a test.
 
 ## Optimisations
 
+Two goals ([#14](https://github.com/redox-rpi/tinycc/issues/14)): `-O2`
+(or `-O3`) asks for the fastest code, anything else (`-Os`, `-O1`, no
+flag) for the smallest. They differ in one place, unrolling, marked below; every
+other optimisation makes code both smaller and faster and runs for both.
+On the Pi `-O2` is not yet faster than `-Os` (see
+[vc4-components.md](docs/vc4-components.md), Goals), so `-Os` stays the
+default.
+
 What vc4-tcc does beyond TinyCC's usual code:
 - loops: the `for` increment and the loop condition are compiled after the
   body (tokens saved), the condition as "jump back if true"; a short
-  condition (up to 8 tokens) also at the top as the entry test, a longer
-  one is reached by a jump on entry. A lone `x++` increment becomes `++x`.
+  condition also at the top as the entry test (up to 3 tokens, enough for
+  `i < n`), a longer one is reached by a jump on entry. A lone `x++` increment becomes `++x`.
   Expressions with `enum`, `struct`, `union` or `{` keep TCC's usual order
   (scope rules).
 - register variables: before a function is compiled, its body's tokens
@@ -131,6 +142,14 @@ What vc4-tcc does beyond TinyCC's usual code:
   4-byte `#simm16` form; `st rX,(r7+n)` directly followed by
   `ld rY,(r7+n)` becomes `mov rY,rX` or nothing.
 - `p[i]` for bytes: `add rB,ra,rb; ldb rd,(rB)` becomes `ldb rd,(ra+rb)`.
+- loop placement (#40: a function with a tight loop that would sit badly
+  in the VPU's 32-byte fetch blocks moves by 2-30 bytes) is off for both
+  goals; `-DVC4_LOOP_PLACEMENT=1` builds it in (#14, Tests 1385, 1387).
+- complete unrolling, `-O2` only: `for (k = C0; k < C1; k++)` and
+  similar loops with constant bounds that run at most 8 times become
+  copies of the body with `k` a constant in each (192 body tokens at
+  most); not when the body has `break`, `continue`, `goto`, labels, an
+  inner loop or changes `k`.
 
 How far this is from GCC, and what could come next, is in
 [docs/vc4-optimisations.md](docs/vc4-optimisations.md) and
@@ -160,7 +179,10 @@ than sim-rt has are left out.
   VC4 or with `-DTCC_LOOP_ROTATE` (native `make test` passes with it; such
   a TCC builds itself reproducibly when both stages get the define:
   `make test`'s `tccb` compiles stage 2 without `--extra-cflags`, so with
-  the define given only through `configure` its compare fails). A short
+  the define given only through `configure` its compare fails). With
+  `-O2`, short loops with constant bounds are unrolled completely
+  (`tok_str_tokens()` in `tccpp.c` reads the saved tokens; tests2
+  passes with `-DTCC_LOOP_ROTATE` and `-O2`). A short
   loop condition is compiled twice (entry test and loop end), so a warning
   in it is printed twice; `gind()` marks jump targets for
   vc4-gen.c's store-to-load forwarding (`vc4_label_ind`, declared in
